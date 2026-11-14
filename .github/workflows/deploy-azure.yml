@@ -1,0 +1,36 @@
+name: Deploy to Azure VM
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: azure-production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.AZURE_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.AZURE_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+      - name: Deploy current commit
+        env:
+          AZURE_HOST: ${{ secrets.AZURE_HOST }}
+          AZURE_SSH_USER: ${{ secrets.AZURE_SSH_USER }}
+        run: |
+          ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            "$AZURE_SSH_USER@$AZURE_HOST" \
+            'cd /opt/ai-job-search && git pull --ff-only origin master && docker compose -p ai-job-search -f docker-compose.prod.yml --env-file .env config --quiet && docker compose -p ai-job-search -f docker-compose.prod.yml --env-file .env up -d --build'

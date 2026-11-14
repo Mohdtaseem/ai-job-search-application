@@ -1,0 +1,165 @@
+# Production Docker Compose - standalone configuration
+# Use with: docker compose -f docker-compose.prod.yml up -d --build
+# DO NOT combine with docker-compose.yml (avoids volume merge issues)
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-job-search-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-jobsearch}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the production .env file}
+      POSTGRES_DB: ${POSTGRES_DB:-jobsearch}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    # Port 5432 NOT exposed in production (internal only)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jobsearch}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: ai-job-search-redis
+    # Port 6379 NOT exposed in production (internal only)
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: ./backend/Dockerfile
+    container_name: ai-job-search-backend
+    environment:
+      - DATABASE_URL=postgresql+psycopg://${POSTGRES_USER:-jobsearch}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the production .env file}@postgres:5432/${POSTGRES_DB:-jobsearch}
+      - REDIS_URL=redis://redis:6379/0
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - SERPAPI_KEY=${SERPAPI_KEY:-}
+      - APP_DOMAIN=${APP_DOMAIN}
+      - SECRET_KEY=${SECRET_KEY}
+      - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      - REFRESH_TOKEN_EXPIRE_DAYS=${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      - UPLOAD_DIR=/app/uploads
+      - CORS_ORIGINS=${CORS_ORIGINS}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USERNAME=${SMTP_USERNAME:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - SMTP_FROM_EMAIL=${SMTP_FROM_EMAIL:-}
+      - SMTP_USE_TLS=${SMTP_USE_TLS:-true}
+      - PYTHONPATH=/app
+    # Port 8000 NOT exposed directly (nginx handles via frontend)
+    volumes:
+      - uploads_data:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: ai-job-search-frontend
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: ai-job-search-caddy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - frontend
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: ./backend/Dockerfile
+    container_name: ai-job-search-worker
+    command: ["python", "-m", "arq", "app.worker.WorkerSettings"]
+    environment:
+      - DATABASE_URL=postgresql+psycopg://${POSTGRES_USER:-jobsearch}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the production .env file}@postgres:5432/${POSTGRES_DB:-jobsearch}
+      - REDIS_URL=redis://redis:6379/0
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - SERPAPI_KEY=${SERPAPI_KEY:-}
+      - APP_DOMAIN=${APP_DOMAIN}
+      - SECRET_KEY=${SECRET_KEY}
+      - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      - REFRESH_TOKEN_EXPIRE_DAYS=${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      - UPLOAD_DIR=/app/uploads
+      - AI_TIMEOUT_SECONDS=120
+      - AI_MAX_RETRIES=${AI_MAX_RETRIES:-3}
+      - AI_RATE_LIMIT_RPM=${AI_RATE_LIMIT_RPM:-10}
+      - AI_RATE_LIMIT_TPM=10000
+      - PYTHONPATH=/app
+    volumes:
+      - uploads_data:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import redis; r = redis.from_url('redis://redis:6379/0'); r.ping(); print('OK')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  # Use EXTERNAL volumes to preserve existing data across deployments
+  postgres_data:
+    external: true
+    name: ai-job-search_postgres_data
+  redis_data:
+    external: true
+    name: ai-job-search_redis_data
+  uploads_data:
+    external: true
+    name: ai-job-search_uploads_data
+  caddy_data:
+  caddy_config:

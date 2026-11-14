@@ -1,0 +1,10 @@
+# Exclude build output and dependencies from build context
+dist
+node_modules
+.env
+.env.local
+.env.*.local
+*.log
+.DS_Store
+coverage
+.nyc_output

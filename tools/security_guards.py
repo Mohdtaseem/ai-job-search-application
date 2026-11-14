@@ -101,6 +101,11 @@ ALLOWED_PERMISSIONS = {
     # Reads a file or stdin, writes only to an explicit --out, never fetches.
     "Bash(python tools/posting_guard.py:*)",
     "Bash(python3 tools/posting_guard.py:*)",
+    # Phase 1A: AI infrastructure
+    "Bash(python -m tools.ai.client:*)",
+    "Bash(python3 -m tools.ai.client:*)",
+    "Bash(python -m workflows.*:*)",
+    "Bash(python3 -m workflows.*:*)",
 }
 
 # Rules that must stay in .claude/settings.json permissions.ask. An ask rule

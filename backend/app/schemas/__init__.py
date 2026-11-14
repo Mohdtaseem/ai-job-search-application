@@ -1,0 +1,66 @@
+"""Schemas package."""
+from app.schemas.auth import (
+    UserRegister,
+    UserLogin,
+    UserResponse,
+    RefreshTokenRequest,
+)
+from app.schemas.profile import (
+    ProfileCreate,
+    ProfileUpdate,
+    ProfileResponse,
+    ResumeUploadResponse,
+    ResumeListResponse,
+    ResumeResponse,
+)
+from app.schemas.job import (
+    JobCreate,
+    JobUpdate,
+    JobResponse,
+    SavedJobCreate,
+    SavedJobUpdate,
+    SavedJobResponse,
+    ApplicationCreate,
+    ApplicationUpdate,
+    ApplicationResponse,
+    GeneratedDocumentResponse,
+    JobRankRequest,
+    JobScrapeRequest,
+)
+from app.schemas.auto_apply import (
+    AutoApplySettingsBase,
+    AutoApplySettingsUpdate,
+    AutoApplySettingsResponse,
+    AutoApplyLogResponse,
+    AutoApplyStatsResponse,
+)
+
+__all__ = [
+    "UserRegister",
+    "UserLogin",
+    "UserResponse",
+    "RefreshTokenRequest",
+    "ProfileCreate",
+    "ProfileUpdate",
+    "ProfileResponse",
+    "ResumeUploadResponse",
+    "ResumeListResponse",
+    "ResumeResponse",
+    "JobCreate",
+    "JobUpdate",
+    "JobResponse",
+    "SavedJobCreate",
+    "SavedJobUpdate",
+    "SavedJobResponse",
+    "ApplicationCreate",
+    "ApplicationUpdate",
+    "ApplicationResponse",
+    "GeneratedDocumentResponse",
+    "JobRankRequest",
+    "JobScrapeRequest",
+    "AutoApplySettingsBase",
+    "AutoApplySettingsUpdate",
+    "AutoApplySettingsResponse",
+    "AutoApplyLogResponse",
+    "AutoApplyStatsResponse",
+]

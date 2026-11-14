@@ -119,3 +119,16 @@ company_research/*.json
 
 # Brainstorm mockups (superpowers visual companion) - never ship
 .superpowers/
+
+# Deployment secrets and local session data
+cookies*.txt
+login*.json
+refresh.json
+register.json
+process_job*.json
+saved_jobs.json
+test_*.json
+auto_apply_update*.json
+auto_apply_settings.json
+bulk_docs.json
+uploads/

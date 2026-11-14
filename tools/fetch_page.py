@@ -274,5 +274,61 @@ def main(argv=None) -> int:
     return 0
 
 
+async def fetch_page_text(url: str, max_chars: int = 6000) -> str:
+    """Fetch a page and return its tag-stripped text content.
+
+    This is a programmatic interface for services that need to fetch job posting text.
+    Returns the plain text content, capped at max_chars.
+    """
+    import tempfile
+    from pathlib import Path
+
+    # Create a temporary output file
+    out = Path(tempfile.gettempdir()) / f"fetch_page_{hashlib.sha1(url.encode()).hexdigest()[:12]}.html"
+
+    scheme = urlsplit(url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Only http(s) URLs are supported, got scheme {scheme!r}")
+
+    current = url
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+
+    for redirects in range(MAX_REDIRECTS + 1):
+        scheme = urlsplit(current).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(f"Redirect target must be http(s), got scheme {scheme!r}")
+
+        rc, message = gate(current)
+        if rc != 0:
+            raise RuntimeError(f"robots.txt does not permit this path: {message}")
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Fetch exceeded the time limit")
+
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, body_name = tempfile.mkstemp(dir=out.parent, prefix=".fetch_page.", suffix=".tmp")
+        os.close(fd)
+        body = Path(body_name)
+        try:
+            code, location = (
+                fetch_with_curl(current, body, remaining)
+                if shutil.which("curl") else fetch_with_urllib(current, body, remaining)
+            )
+            if code in (301, 302, 303, 307, 308) and location:
+                if redirects == MAX_REDIRECTS:
+                    raise RuntimeError(f"More than {MAX_REDIRECTS} redirects")
+                current = urljoin(current, quote(location, encoding="iso-8859-1", safe=string.punctuation))
+                continue
+            os.replace(body, out)
+            break
+        finally:
+            body.unlink(missing_ok=True)
+
+    # Extract and return text
+    text = strip_tags(decode_page(out.read_bytes()), max_chars)
+    return text
+
+
 if __name__ == "__main__":
     sys.exit(main())

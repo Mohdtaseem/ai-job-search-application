@@ -1,0 +1,992 @@
+"""Automated job discovery service for scraping jobs from multiple sources."""
+import asyncio
+import logging
+import re
+from datetime import datetime, timedelta
+from typing import List, Optional, Dict, Any, Tuple
+from uuid import UUID
+from urllib.parse import urlparse
+
+from sqlalchemy import select, and_
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.models.job import Job, SavedJob, JobSource, JobSourceType
+from app.models.profile import CandidateProfile
+from app.services.ai_integration import AIIntegrationService
+from app.services.provider_registry import get_provider_registry
+from tools.fetch_page import fetch_page_text
+
+logger = logging.getLogger("services.job_discovery")
+settings = get_settings()
+
+
+# Generic words that should not count as meaningful matches on their own
+GENERIC_TECH_WORDS = {
+    "ai", "ml", "engineer", "engineering", "developer", "development",
+    "software", "programmer", "programming", "data", "scientist",
+    "analyst", "manager", "management", "lead", "senior", "junior",
+    "remote", "full", "time", "part", "contract", "full-time",
+    "backend", "frontend", "fullstack", "devops", "cloud",
+    "web", "mobile", "app", "application", "system", "systems",
+}
+
+
+class SerpAPIError(Exception):
+    """Custom exception for SerpAPI errors with structured details."""
+    def __init__(self, message: str, status_code: Optional[int] = None, error_type: Optional[str] = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_type = error_type
+
+
+class JobDiscoveryService:
+    """Service for automatically discovering jobs from configured sources."""
+
+    def __init__(self, db: AsyncSession, user_id: UUID):
+        self.db = db
+        self.user_id = user_id
+        self.ai_integration = AIIntegrationService(db, user_id)
+
+    async def get_active_sources(self) -> List[JobSource]:
+        """Get all active job sources for the user."""
+        result = await self.db.execute(
+            select(JobSource).where(
+                JobSource.user_id == self.user_id,
+                JobSource.is_active == True,
+            )
+        )
+        return list(result.scalars().all())
+
+    async def ensure_profile_search_source(self) -> tuple[JobSource, bool]:
+        """Provision job-board-focused search sources from the candidate profile.
+
+        The provider credential is configured once by the application operator; users
+        only need a profile and the Discover action. Source rows remain user-scoped so
+        each user's query can use their own role and location.
+        """
+        profile = await self.ai_integration.get_user_profile()
+        if not profile:
+            raise ValueError("Create a candidate profile before discovering jobs.")
+
+        if not settings.SERPAPI_KEY:
+            raise RuntimeError("Job discovery is not configured. The app operator must set SERPAPI_KEY once on the server.")
+
+        role = (profile.linkedin_headline or "").strip()
+        if not role and profile.experience:
+            role = str(profile.experience[0].get("title", "")).strip()
+        skills = [str(skill).strip() for skill in (profile.technical_skills or []) if str(skill).strip()]
+        query_parts = [role] + skills[:3]
+        query = " ".join(part for part in query_parts if part).strip()
+        if not query:
+            raise ValueError("Add a job title or skills to your profile before searching.")
+
+        # Public URLs are found through the configured search provider. The app
+        # does not log into or automate actions on the job-board websites.
+        portals = [
+            ("LinkedIn", "linkedin.com", "linkedin.com/jobs/view"),
+            ("Indeed", "indeed.com", "indeed.com/viewjob"),
+            ("Naukri", "naukri.com", "naukri.com/job-listings"),
+            ("Glassdoor", "glassdoor.com", "glassdoor.com/job-listing"),
+            ("Wellfound", "wellfound.com", "wellfound.com/jobs"),
+            ("Monster", "monster.com", "monster.com/job-openings"),
+        ]
+        source_specs = [
+            {
+                "name": f"{name} Jobs (profile)",
+                "engine": "google",
+                "domain": domain,
+                "query": f"site:{path} {query} jobs",
+            }
+            for name, domain, path in portals
+        ]
+        existing_result = await self.db.execute(
+            select(JobSource).where(
+                JobSource.user_id == self.user_id,
+                JobSource.source_type == JobSourceType.SEARCH,
+                JobSource.name.in_([spec["name"] for spec in source_specs] + [
+                    "Google Jobs (profile)", "LinkedIn Jobs (profile)",
+                ]),
+            )
+        )
+        existing_by_name = {source.name: source for source in existing_result.scalars().all()}
+        sources = []
+        source_created = False
+        for spec in source_specs:
+            source = existing_by_name.get(spec["name"])
+            params = {
+                "engine": spec["engine"],
+                "portal_domain": spec["domain"],
+                **({"location": profile.location} if profile.location else {}),
+            }
+            if source is None:
+                source = JobSource(
+                    user_id=self.user_id,
+                    name=spec["name"],
+                    source_type=JobSourceType.SEARCH,
+                    url="https://serpapi.com/search",
+                    params=params,
+                    search_query=spec["query"],
+                    max_results=20,
+                    is_active=True,
+                )
+                self.db.add(source)
+                source_created = True
+            else:
+                source.is_active = True
+                source.params = params
+                source.search_query = spec["query"]
+            sources.append(source)
+        for legacy_name in ("Google Jobs (profile)", "LinkedIn Jobs (profile)"):
+            legacy = existing_by_name.get(legacy_name)
+            if legacy:
+                legacy.is_active = False
+        await self.db.commit()
+        for source in sources:
+            await self.db.refresh(source)
+        return sources[0], source_created
+
+    async def discover_jobs_from_source(self, source: JobSource) -> List[Job]:
+        """Discover jobs from a single source."""
+        jobs = []
+
+        if source.source_type == "rss":
+            jobs = await self._discover_from_rss(source)
+        elif source.source_type == "api":
+            jobs = await self._discover_from_api(source)
+        elif source.source_type == "search":
+            jobs = await self._discover_from_search(source)
+        else:
+            logger.warning(f"Unknown source type: {source.source_type}")
+
+        return jobs
+
+    async def _discover_from_rss(self, source: JobSource) -> List[Job]:
+        """Discover jobs from RSS feed."""
+        jobs = []
+        try:
+            import feedparser
+            feed = feedparser.parse(source.url)
+
+            for entry in feed.entries[:source.max_results or 20]:
+                # Extract job URL
+                job_url = entry.get("link", "")
+                if not job_url:
+                    continue
+
+                # Check if already exists
+                existing = await self._get_job_by_url(job_url)
+                if existing:
+                    # A globally known job may still be new to this user. Return it
+                    # so the profile relevance and per-user save steps can run.
+                    jobs.append(existing)
+                    continue
+
+                # Extract title and company
+                title = entry.get("title", "Unknown")
+                company = self._extract_company(entry)
+
+                job = Job(
+                    url=job_url,
+                    title=title,
+                    company=company,
+                    location=entry.get("location", ""),
+                    description=entry.get("summary", ""),
+                    portal=source.name,
+                    scraped_at=datetime.now(),
+                    raw_data={"rss_entry": entry, "source_type": source.source_type},
+                )
+                self.db.add(job)
+                jobs.append(job)
+
+            await self.db.commit()
+            for job in jobs:
+                await self.db.refresh(job)
+                # Create ATS provider mapping after job is committed
+                await self._create_provider_mapping(job)
+
+        except Exception as e:
+            logger.error(f"Failed to discover from RSS {source.url}: {e}")
+
+        return jobs
+
+    async def _discover_from_api(self, source: JobSource) -> List[Job]:
+        """Discover jobs from API endpoint."""
+        jobs = []
+        try:
+            import httpx
+            headers = source.headers or {}
+            params = source.params or {}
+
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.get(source.url, headers=headers, params=params)
+                response.raise_for_status()
+                data = response.json()
+
+            # Handle different API response formats
+            job_list = self._extract_jobs_from_api_response(data, source)
+
+            for job_data in job_list[:source.max_results or 20]:
+                job_url = job_data.get("url") or job_data.get("apply_url") or job_data.get("link")
+                if not job_url:
+                    continue
+
+                existing = await self._get_job_by_url(job_url)
+                if existing:
+                    # Deduplicate the global Job row, not this user's discovery.
+                    jobs.append(existing)
+                    continue
+
+                job = Job(
+                    url=job_url,
+                    title=job_data.get("title", "Unknown"),
+                    company=job_data.get("company", "Unknown"),
+                    location=job_data.get("location", ""),
+                    description=job_data.get("description", ""),
+                    portal=source.name,
+                    scraped_at=datetime.now(),
+                    raw_data={**job_data, "source_type": source.source_type},
+                )
+                self.db.add(job)
+                jobs.append(job)
+
+            await self.db.commit()
+            for job in jobs:
+                await self.db.refresh(job)
+                # Create ATS provider mapping after job is committed
+                await self._create_provider_mapping(job)
+
+        except Exception as e:
+            logger.error(f"Failed to discover from API {source.url}: {e}")
+
+        return jobs
+
+    async def _discover_from_search(self, source: JobSource) -> List[Job]:
+        """Discover jobs from search query using SerpAPI."""
+        jobs = []
+
+        # Check if SerpAPI key is configured
+        serpapi_key = settings.SERPAPI_KEY
+        logger.info(f"[DEBUG] SerpAPI key configured: {bool(serpapi_key)}, length: {len(serpapi_key) if serpapi_key else 0}")
+        if not serpapi_key:
+            logger.error(f"SerpAPI key not configured for search source {source.name}")
+            return jobs
+
+        try:
+            import httpx
+
+            # Build search query
+            query = source.search_query
+            if not query:
+                # Fallback to user profile keywords
+                profile = await self.ai_integration.get_user_profile()
+                if profile and profile.technical_skills:
+                    query = " ".join(profile.technical_skills[:5]) + " jobs"
+                else:
+                    logger.warning(f"No search query configured for source {source.name}")
+                    return jobs
+
+            # Get engine from source params, default to google_jobs for backward compatibility
+            engine = source.params.get("engine", "google_jobs") if source.params else "google_jobs"
+
+            # Build SerpAPI parameters based on engine
+            params = self._build_serpapi_params(
+                query=query,
+                engine=engine,
+                api_key=serpapi_key,
+                max_results=source.max_results or 20,
+                source_params=source.params
+            )
+
+            # Make request to SerpAPI
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                logger.info(f"[DEBUG] Making SerpAPI request with params: engine={engine}, query={query[:100]}")
+                response = await client.get("https://serpapi.com/search", params=params)
+
+                # Handle HTTP errors with structured details
+                if response.status_code != 200:
+                    error_detail = self._parse_serpapi_error(response)
+                    logger.error(f"[DEBUG] SerpAPI error response: status={response.status_code}, data={error_detail}")
+                    raise SerpAPIError(
+                        f"SerpAPI error: {error_detail}",
+                        status_code=response.status_code,
+                        error_type=self._classify_serpapi_error(response.status_code)
+                    )
+
+                response.raise_for_status()
+                data = response.json()
+                logger.info(f"[DEBUG] SerpAPI response keys: {list(data.keys())}")
+                if 'jobs_results' in data:
+                    logger.info(f"[DEBUG] Found {len(data['jobs_results'])} jobs_results")
+                if 'organic_results' in data:
+                    logger.info(f"[DEBUG] Found {len(data['organic_results'])} organic_results")
+                if 'error' in data:
+                    logger.error(f"[DEBUG] SerpAPI error in response: {data['error']}")
+
+            # Parse SerpAPI response based on engine
+            job_list = self._extract_jobs_from_serpapi_response(data, engine)
+            # Google web search can return unrelated aggregators even when the
+            # query contains site:linkedin.com. Keep this source limited to real
+            # LinkedIn job detail pages so it is not mislabeled as LinkedIn data.
+            if re.search(r"site:\s*linkedin\.com/jobs", query, re.IGNORECASE):
+                job_list = [
+                    job_data for job_data in job_list
+                    if self._is_linkedin_job_url(
+                        job_data.get("url") or job_data.get("apply_link") or job_data.get("link") or ""
+                    )
+                ]
+            portal_domain = (source.params or {}).get("portal_domain")
+            if portal_domain:
+                job_list = [
+                    job_data for job_data in job_list
+                    if self._url_matches_domain(
+                        job_data.get("url") or job_data.get("apply_link") or job_data.get("link") or "",
+                        portal_domain,
+                    )
+                ]
+            logger.info(f"[DEBUG] Extracted {len(job_list)} jobs from SerpAPI response")
+
+            for job_data in job_list[:source.max_results or 20]:
+                job_url = job_data.get("url") or job_data.get("apply_link") or job_data.get("link")
+                logger.info(f"[DEBUG] Processing job: title={job_data.get('title')}, url={job_url}")
+                if not job_url:
+                    logger.info(f"[DEBUG] Skipping job - no URL found")
+                    continue
+
+                # Validate URL
+                if not self._is_valid_job_url(job_url):
+                    logger.info(f"[DEBUG] Skipping invalid job URL: {job_url}")
+                    continue
+
+                existing = await self._get_job_by_url(job_url)
+                if existing:
+                    logger.info(f"[DEBUG] Skipping duplicate job URL: {job_url}")
+                    # Existing jobs must still flow through relevance filtering and
+                    # SavedJob creation for the user who just discovered them.
+                    jobs.append(existing)
+                    continue
+
+                job = Job(
+                    url=job_url,
+                    title=job_data.get("title", "Unknown"),
+                    company=job_data.get("company_name", "Unknown"),
+                    location=job_data.get("location", ""),
+                    description=job_data.get("description", ""),
+                    portal=source.name.removesuffix(" Jobs (profile)"),
+                    scraped_at=datetime.now(),
+                    raw_data={**job_data, "source_type": source.source_type},
+                )
+                self.db.add(job)
+                jobs.append(job)
+                logger.info(f"[DEBUG] Added job to save: {job.title} at {job.company}")
+
+            await self.db.commit()
+            logger.info(f"[DEBUG] Committed {len(jobs)} jobs to database")
+            for job in jobs:
+                await self.db.refresh(job)
+                # Create ATS provider mapping after job is committed
+                await self._create_provider_mapping(job)
+
+        except SerpAPIError as e:
+            logger.error(f"SerpAPI error for source {source.name}: {e}")
+            # Re-raise with context for upstream handling
+            raise
+        except httpx.TimeoutException:
+            logger.error(f"SerpAPI timeout for source {source.name}")
+            raise SerpAPIError("SerpAPI request timed out", error_type="timeout")
+        except Exception as e:
+            logger.error(f"Failed to discover from search {source.name}: {e}")
+            raise SerpAPIError(f"Unexpected error: {str(e)}", error_type="unknown")
+
+        return jobs
+
+    def _build_serpapi_params(
+        self,
+        query: str,
+        engine: str,
+        api_key: str,
+        max_results: int,
+        source_params: Optional[Dict] = None
+    ) -> Dict[str, Any]:
+        """Build SerpAPI request parameters based on engine type."""
+        base_params = {
+            "engine": engine,
+            "q": query,
+            "api_key": api_key,
+            "num": min(max_results, 100),  # SerpAPI max is 100
+        }
+
+        # Add optional location parameter if provided
+        if source_params and source_params.get("location"):
+            base_params["location"] = source_params["location"]
+
+        # Engine-specific parameters
+        if engine == "google":
+            # For Google web search, we can add additional parameters
+            base_params["safe"] = "active"
+            # Optional: gl (country), hl (language) could be added from source_params
+            if source_params and source_params.get("gl"):
+                base_params["gl"] = source_params["gl"]
+            if source_params and source_params.get("hl"):
+                base_params["hl"] = source_params["hl"]
+
+        return base_params
+
+    def _extract_jobs_from_serpapi_response(self, data: Dict, engine: str) -> List[Dict]:
+        """Extract and normalize job list from SerpAPI response based on engine."""
+        if engine == "google_jobs":
+            return self._extract_jobs_from_google_jobs(data)
+        elif engine == "google":
+            return self._extract_jobs_from_google_organic(data)
+        else:
+            logger.warning(f"Unsupported SerpAPI engine: {engine}, defaulting to google_jobs parser")
+            return self._extract_jobs_from_google_jobs(data)
+
+    def _extract_jobs_from_google_jobs(self, data: Dict) -> List[Dict]:
+        """Extract job list from SerpAPI Google Jobs response (jobs_results)."""
+        jobs = []
+
+        # SerpAPI Google Jobs returns jobs in 'jobs_results' array
+        if isinstance(data, dict) and "jobs_results" in data:
+            jobs_results = data["jobs_results"]
+            if isinstance(jobs_results, list):
+                for job in jobs_results:
+                    if isinstance(job, dict):
+                        # Normalize the job data
+                        normalized = {
+                            "title": job.get("title", ""),
+                            "company_name": job.get("company_name", ""),
+                            "location": job.get("location", ""),
+                            "description": job.get("description", ""),
+                            "url": job.get("apply_link") or job.get("link") or job.get("share_link", ""),
+                            "via": job.get("via", ""),
+                            "extensions": job.get("extensions", []),
+                            "job_id": job.get("job_id", ""),
+                        }
+                        jobs.append(normalized)
+
+        return jobs
+
+    def _extract_jobs_from_google_organic(self, data: Dict) -> List[Dict]:
+        """Extract job list from SerpAPI Google Web Search response (organic_results).
+
+        Normalizes organic search results into job-like structures.
+        Filters for LinkedIn job URLs and extracts available metadata.
+        """
+        jobs = []
+
+        if not isinstance(data, dict) or "organic_results" not in data:
+            return jobs
+
+        organic_results = data["organic_results"]
+        if not isinstance(organic_results, list):
+            return jobs
+
+        for result in organic_results:
+            if not isinstance(result, dict):
+                continue
+
+            # Extract URL - prefer LinkedIn job detail URLs
+            url = result.get("link", "")
+            if not url:
+                continue
+
+            # Validate URL format
+            if not self._is_valid_job_url(url):
+                continue
+
+            # Filter: prefer LinkedIn job URLs when searching for LinkedIn jobs
+            # but don't exclude other potential job sites
+            parsed_url = urlparse(url)
+            domain = parsed_url.netloc.lower()
+
+            # Skip obvious non-job pages
+            skip_domains = {
+                "youtube.com", "twitter.com", "x.com", "facebook.com",
+                "instagram.com", "pinterest.com", "reddit.com", "quora.com",
+                "github.com", "gitlab.com", "stackoverflow.com"
+            }
+            if any(skip in domain for skip in skip_domains):
+                continue
+
+            # Extract title
+            title = result.get("title", "").strip()
+            if not title:
+                continue
+
+            # Extract snippet/description
+            description = result.get("snippet", "") or result.get("description", "") or ""
+
+            # Extract company name from rich snippets or title heuristics
+            company_name = self._extract_company_from_organic_result(result, title)
+
+            # Extract location if available in rich snippets
+            location = self._extract_location_from_organic_result(result)
+
+            normalized = {
+                "title": title,
+                "company_name": company_name,
+                "location": location,
+                "description": description,
+                "url": url,
+                "via": domain,
+                "extensions": [],
+                "job_id": "",
+            }
+            jobs.append(normalized)
+
+        return jobs
+
+    def _extract_company_from_organic_result(self, result: Dict, title: str) -> str:
+        """Extract company name from Google organic result."""
+        # Try rich snippets / structured data
+        if "rich_snippet" in result and isinstance(result["rich_snippet"], dict):
+            rich = result["rich_snippet"]
+            # Check for organization/organization name
+            if rich.get("type") == "job_posting":
+                if "hiring_organization" in rich and isinstance(rich["hiring_organization"], dict):
+                    return rich["hiring_organization"].get("name", "")
+                if "organization" in rich and isinstance(rich["organization"], dict):
+                    return rich["organization"].get("name", "")
+
+        # Try sitelinks or inline structured data
+        if "sitelinks" in result and isinstance(result["sitelinks"], dict):
+            inline = result["sitelinks"].get("inline", [])
+            if inline and isinstance(inline, list):
+                for link in inline:
+                    if isinstance(link, dict) and "title" in link:
+                        # Often the first sitelink is the company
+                        return link["title"]
+
+        # Fallback: heuristic from title
+        # Common patterns: "Job Title at Company Name" or "Company Name - Job Title"
+        patterns = [
+            r"\s+at\s+([^-|]+?)(?:\s*[-|]\s*|\s*$)",  # "at Company Name"
+            r"^([^-|]+?)\s*[-|]\s*",                   # "Company Name - "
+            r"^([^-|]+?)\s+is hiring",                 # "Company Name is hiring"
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, title, re.IGNORECASE)
+            if match:
+                company = match.group(1).strip()
+                # Filter out generic words
+                if company.lower() not in GENERIC_TECH_WORDS and len(company) > 1:
+                    return company
+
+        return "Unknown"
+
+    def _extract_location_from_organic_result(self, result: Dict) -> str:
+        """Extract location from Google organic result rich snippets."""
+        # Check rich snippets for job_posting location
+        if "rich_snippet" in result and isinstance(result["rich_snippet"], dict):
+            rich = result["rich_snippet"]
+            if rich.get("type") == "job_posting":
+                location = rich.get("job_location")
+                if isinstance(location, dict):
+                    parts = []
+                    if location.get("address", {}).get("addressLocality"):
+                        parts.append(location["address"]["addressLocality"])
+                    if location.get("address", {}).get("addressRegion"):
+                        parts.append(location["address"]["addressRegion"])
+                    if location.get("address", {}).get("addressCountry"):
+                        parts.append(location["address"]["addressCountry"])
+                    return ", ".join(parts) if parts else ""
+                elif isinstance(location, str):
+                    return location
+
+        # Check for displayed_location or similar fields
+        for field in ["displayed_location", "location", "job_location"]:
+            if field in result and result[field]:
+                val = result[field]
+                if isinstance(val, str):
+                    return val
+                elif isinstance(val, dict) and val.get("name"):
+                    return val["name"]
+
+        return ""
+
+    def _is_valid_job_url(self, url: str) -> bool:
+        """Validate job URL format."""
+        try:
+            parsed = urlparse(url)
+            if not (parsed.scheme and parsed.netloc):
+                return False
+            # Must be HTTP/HTTPS
+            if parsed.scheme not in ("http", "https"):
+                return False
+            # Allow Google Jobs redirect URLs (they contain /search?ibp=htl;jobs parameter)
+            # These are Google search URLs that redirect to actual job postings
+            query = parsed.query.lower()
+            if "google.com" in parsed.netloc.lower() and "ibp=htl;jobs" in query:
+                return True
+            # Skip obvious non-job paths
+            path = parsed.path.lower()
+            if any(skip in path for skip in ["/login", "/signup", "/register", "/auth", "/search", "/jobs/search"]):
+                return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_linkedin_job_url(url: str) -> bool:
+        """Accept only direct LinkedIn job-detail URLs for LinkedIn searches."""
+        try:
+            parsed = urlparse(url)
+            hostname = (parsed.hostname or "").lower()
+            return (
+                parsed.scheme in ("http", "https")
+                and (hostname == "linkedin.com" or hostname.endswith(".linkedin.com"))
+                and parsed.path.lower().startswith("/jobs/view/")
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _url_matches_domain(url: str, domain: str) -> bool:
+        """Match a result only when its URL is hosted on the requested job board."""
+        try:
+            hostname = (urlparse(url).hostname or "").lower().rstrip(".")
+            expected = domain.lower().lstrip(".").rstrip(".")
+            return bool(hostname and (hostname == expected or hostname.endswith(f".{expected}")))
+        except (TypeError, ValueError):
+            return False
+
+    def _parse_serpapi_error(self, response) -> str:
+        """Parse SerpAPI error response for meaningful error messages."""
+        try:
+            error_data = response.json()
+            if isinstance(error_data, dict):
+                # SerpAPI error format: {"error": "message", ...}
+                return error_data.get("error") or error_data.get("message") or response.text[:200]
+        except Exception:
+            pass
+        return response.text[:200] if response.text else f"HTTP {response.status_code}"
+
+    def _classify_serpapi_error(self, status_code: int) -> str:
+        """Classify SerpAPI error type for proper handling."""
+        if status_code == 401:
+            return "authentication"
+        elif status_code == 429:
+            return "rate_limit"
+        elif status_code >= 500:
+            return "server_error"
+        elif status_code == 400:
+            return "bad_request"
+        elif status_code == 404:
+            return "not_found"
+        else:
+            return "unknown"
+
+    def _extract_company(self, entry: Dict) -> str:
+        """Extract company name from RSS entry."""
+        # Try various fields
+        for field in ["company", "author", "publisher", "source"]:
+            if entry.get(field):
+                return entry[field]
+
+        # Try to extract from title - handle "Company: Title" format
+        title = entry.get("title", "")
+        # Pattern: "Company: Title" or "Company - Title"
+        match = re.search(r"^([^:|-]+)[:|-]\s", title)
+        if match:
+            return match.group(1).strip()
+
+        # Pattern: "at Company" (original pattern)
+        match = re.search(r"at\s+([^-|]+)", title, re.IGNORECASE)
+        if match:
+            return match.group(1).strip()
+
+        return "Unknown"
+
+    def _extract_jobs_from_api_response(self, data: Any, source: JobSource) -> List[Dict]:
+        """Extract job list from various API response formats."""
+        # Handle common formats
+        if isinstance(data, list):
+            return data
+
+        if isinstance(data, dict):
+            for key in ["jobs", "results", "data", "items", "postings"]:
+                if key in data and isinstance(data[key], list):
+                    return data[key]
+
+            # Single job object
+            return [data]
+
+        return []
+
+    async def _get_job_by_url(self, url: str) -> Optional[Job]:
+        """Check if job already exists by URL."""
+        result = await self.db.execute(select(Job).where(Job.url == url))
+        return result.scalar_one_or_none()
+
+    def _build_profile_keywords(self, profile: CandidateProfile) -> List[str]:
+        """Build expanded keyword list from all profile signals."""
+        keywords = set()
+
+        # Technical skills (primary signal)
+        for skill in (profile.technical_skills or []):
+            skill_lower = skill.lower().strip()
+            if skill_lower and skill_lower not in GENERIC_TECH_WORDS:
+                keywords.add(skill_lower)
+
+        # Target sectors (list of dicts: {"sector": "...", "example_companies": [...]})
+        target_sectors = profile.target_sectors or []
+        if isinstance(target_sectors, dict):
+            sector_iter = target_sectors.keys()
+        elif isinstance(target_sectors, list):
+            sector_iter = [s.get("sector", "") for s in target_sectors if isinstance(s, dict)]
+        else:
+            sector_iter = []
+
+        for sector in sector_iter:
+            sector_lower = sector.lower().strip()
+            if sector_lower:
+                keywords.add(sector_lower)
+
+        # Passions
+        for passion in (profile.passions or []):
+            passion_lower = passion.lower().strip()
+            if passion_lower and passion_lower not in GENERIC_TECH_WORDS:
+                keywords.add(passion_lower)
+
+        # Experience titles - extract meaningful words
+        for exp in (profile.experience or []):
+            title = exp.get("title", "").lower().strip()
+            if title:
+                words = title.split()
+                for word in words:
+                    if len(word) > 3 and word not in GENERIC_TECH_WORDS:
+                        keywords.add(word)
+
+        # Education fields
+        for edu in (profile.education or []):
+            field = edu.get("field", "").lower().strip()
+            if field:
+                words = field.split()
+                for word in words:
+                    if len(word) > 3 and word not in GENERIC_TECH_WORDS:
+                        keywords.add(word)
+
+        return list(keywords)
+
+    def _stage1_keyword_filter(self, job: Job, profile: CandidateProfile) -> Tuple[bool, List[str]]:
+        """
+        Stage 1: Fast keyword-based filter using expanded profile signals.
+        Returns (passes_filter, matched_keywords).
+
+        Logic:
+        - If profile has no keywords → pass through to Stage 2
+        - If job has >= min_hits meaningful keyword matches → pass
+        - If job has 0 meaningful matches → pass through to Stage 2 (let AI decide)
+        - If job has 1 to min_hits-1 matches → reject (insufficient signal)
+        """
+        keywords = self._build_profile_keywords(profile)
+
+        if not keywords:
+            # No profile keywords to match against - pass through to AI
+            return True, []
+
+        job_text = f"{job.title} {job.description or ''}".lower()
+        hits = [kw for kw in keywords if kw in job_text]
+
+        min_hits = settings.JOB_DISCOVERY_STAGE1_MIN_KEYWORD_HITS
+
+        if len(hits) >= min_hits:
+            return True, hits
+        elif len(hits) == 0:
+            # No matches at all - don't reject, let Stage 2 AI decide
+            return True, []
+        else:
+            # Some matches but not enough - reject
+            return False, hits
+
+    async def _stage2_ai_relevance(self, job: Job, profile: CandidateProfile) -> Tuple[bool, float, str]:
+        """
+        Stage 2: Optional AI relevance check for Stage 1 passes.
+        Returns (passes_filter, confidence, reason).
+        """
+        if not settings.JOB_DISCOVERY_USE_AI_RELEVANCE:
+            return True, 1.0, "AI check disabled"
+
+        try:
+            result = await self.ai_integration.check_job_relevance(job, profile)
+            threshold = settings.JOB_DISCOVERY_AI_CONFIDENCE_THRESHOLD
+            passes = result.relevant and result.confidence >= threshold
+            return passes, result.confidence, result.reason
+        except Exception as e:
+            logger.warning(f"Stage 2 AI relevance check failed for job {job.id}: {e}")
+            # On AI failure, default to pass with low confidence to avoid blocking
+            return True, 0.3, f"AI check error: {e}"
+
+    async def _should_auto_save(self, job: Job, profile: CandidateProfile) -> Tuple[bool, Dict[str, Any]]:
+        """
+        Complete two-stage relevance pipeline.
+        Returns (should_save, details_dict).
+        """
+        # Stage 1: Keyword filter
+        stage1_pass, hits = self._stage1_keyword_filter(job, profile)
+        if not stage1_pass:
+            return False, {
+                "stage": 1,
+                "reason": f"Insufficient keyword hits ({len(hits)} < {settings.JOB_DISCOVERY_STAGE1_MIN_KEYWORD_HITS})",
+                "matched_keywords": hits,
+            }
+
+        # Stage 2: AI relevance check
+        stage2_pass, confidence, reason = await self._stage2_ai_relevance(job, profile)
+        if not stage2_pass:
+            return False, {
+                "stage": 2,
+                "reason": reason,
+                "confidence": confidence,
+                "matched_keywords": hits,
+            }
+
+        return True, {
+            "stage": 2,
+            "confidence": confidence,
+            "reason": reason,
+            "matched_keywords": hits,
+        }
+
+    async def run_discovery(self) -> Dict[str, Any]:
+        """Run job discovery for all active sources."""
+        sources = await self.get_active_sources()
+        if not sources:
+            return {"status": "no_sources", "message": "No active job sources configured"}
+
+        total_discovered = 0
+        total_saved = 0
+        saved_job_ids: List[str] = []
+        errors = []
+        warning = None
+
+        # Get user profile for auto-saving
+        profile = await self.ai_integration.get_user_profile()
+
+        if not profile:
+            warning = (
+                "No active candidate profile found. Jobs were discovered but not auto-saved. "
+                "Create a profile at POST /api/v1/profiles to enable relevance-based auto-save."
+            )
+
+        for source in sources:
+            try:
+                # Update last_checked
+                source.last_checked = datetime.now()
+                await self.db.commit()
+
+                discovered = await self.discover_jobs_from_source(source)
+                total_discovered += len(discovered)
+
+                # Auto-save relevant jobs if profile exists
+                if profile and discovered:
+                    for job in discovered:
+                        should_save, details = await self._should_auto_save(job, profile)
+                        if should_save:
+                            if await self._save_job_if_new(job):
+                                total_saved += 1
+                                saved_job_ids.append(str(job.id))
+                                logger.info(
+                                    f"Auto-saved job {job.id} ({job.title} at {job.company}) "
+                                    f"for user {self.user_id}: stage={details.get('stage')}, "
+                                    f"confidence={details.get('confidence')}, "
+                                    f"matched_keywords={details.get('matched_keywords')}"
+                                )
+                        else:
+                            logger.debug(
+                                f"Job {job.id} ({job.title}) filtered out: "
+                                f"stage={details.get('stage')}, reason={details.get('reason')}"
+                            )
+
+            except SerpAPIError as e:
+                error_msg = f"Source {source.name}: {e}"
+                logger.error(error_msg)
+                errors.append(error_msg)
+                # Add structured warning for SerpAPI errors
+                if e.error_type == "authentication":
+                    warning = "SerpAPI authentication failed. Check SERPAPI_KEY configuration."
+                elif e.error_type == "rate_limit":
+                    warning = "SerpAPI rate limit exceeded. Try again later."
+            except Exception as e:
+                error_msg = f"Source {source.name}: {str(e)}"
+                logger.error(error_msg)
+                errors.append(error_msg)
+
+        return {
+            "status": "completed",
+            "sources_checked": len(sources),
+            "jobs_discovered": total_discovered,
+            "jobs_saved": total_saved,
+            "saved_job_ids": saved_job_ids,
+            "errors": errors,
+            "warning": warning,
+        }
+
+    async def _create_provider_mapping(self, job: Job) -> bool:
+        """Create ATS provider mapping for a job if detectable."""
+        try:
+            provider_registry = get_provider_registry(self.db)
+            mapping = await provider_registry.detect_and_map_job(job)
+            if mapping:
+                logger.info(f"Created ATS mapping for job {job.id}: {mapping.provider_type} (confidence: {mapping.detection_confidence})")
+                return True
+        except Exception as e:
+            logger.warning(f"Failed to create provider mapping for job {job.id}: {e}")
+        return False
+
+    async def _save_job_if_new(self, job: Job) -> bool:
+        """Save job to user's saved jobs if not already saved."""
+        # Check if already saved
+        existing = await self.db.execute(
+            select(SavedJob).where(
+                SavedJob.user_id == self.user_id,
+                SavedJob.job_id == job.id,
+            )
+        )
+        if existing.scalar_one_or_none():
+            return False
+
+        saved_job = SavedJob(
+            user_id=self.user_id,
+            job_id=job.id,
+            notes=f"Auto-discovered from {job.portal}",
+            tags=["auto-discovered"],
+        )
+        self.db.add(saved_job)
+        await self.db.commit()
+        return True
+
+    async def close(self):
+        await self.ai_integration.close()
+
+
+# Worker task for automated discovery
+async def discover_jobs_task(ctx: dict, user_id: str) -> dict:
+    """Background task to run automated job discovery for a user."""
+    from app.core.database import get_worker_db_session
+
+    logger.info(f"Starting automated job discovery for user: {user_id}")
+    db = get_worker_db_session()
+    try:
+        service = JobDiscoveryService(db, UUID(user_id))
+        result = await service.run_discovery()
+
+        # Chain ranking task if jobs were saved
+        if result.get("jobs_saved", 0) > 0:
+            try:
+                from arq import create_pool
+                from arq.connections import RedisSettings
+                redis = await create_pool(RedisSettings.from_dsn(settings.REDIS_URL))
+                await redis.enqueue_job("rank_all_saved_jobs_task", user_id)
+                await redis.close()
+                logger.info(f"Enqueued rank_all_saved_jobs_task for user {user_id} after discovery")
+            except Exception as e:
+                logger.warning(f"Failed to enqueue ranking task after discovery: {e}")
+
+        return {"status": "success", **result}
+    except Exception as e:
+        logger.error(f"Job discovery failed: {e}")
+        return {"status": "error", "message": str(e)}
+    finally:
+        await db.close()
