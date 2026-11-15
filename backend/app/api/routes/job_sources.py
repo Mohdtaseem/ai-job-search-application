@@ -202,10 +202,10 @@ async def discover_for_profile(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    """Queue Google Jobs and LinkedIn discovery using shared server configuration."""
+    """Queue the unified profile-based Google Jobs search."""
     service = JobDiscoveryService(db, current_user.id)
     try:
-        _, source_created = await service.ensure_profile_search_source()
+        source, source_created = await service.ensure_profile_search_source()
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     except RuntimeError as exc:
@@ -217,5 +217,5 @@ async def discover_for_profile(
         "status": "queued",
         "job_id": job.job_id,
         "source_created": source_created,
-        "sources": ["Google Jobs", "LinkedIn Jobs"],
+        "sources": [source.name],
     }

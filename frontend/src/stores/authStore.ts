@@ -23,6 +23,8 @@ export const useAuthStore = create<AuthState>()(
       await api.post('/auth/login', { email, password })
       // Tokens are set via HttpOnly cookies by backend
       const userResponse = await api.get('/auth/me')
+      window.sessionStorage.setItem('ai-job-search-authenticated', '1')
+      window.sessionStorage.removeItem('ai-job-search-session-expired')
       set({
         user: userResponse.data,
         isAuthenticated: true,
@@ -36,7 +38,12 @@ export const useAuthStore = create<AuthState>()(
     },
 
     logout: async () => {
-      await api.post('/auth/logout')
+      try {
+        await api.post('/auth/logout')
+      } finally {
+        window.sessionStorage.removeItem('ai-job-search-authenticated')
+        window.sessionStorage.removeItem('ai-job-search-session-expired')
+      }
       set({
         user: null,
         isAuthenticated: false,
@@ -61,5 +68,10 @@ export const useAuthStore = create<AuthState>()(
 
 // Register auth failure handler to avoid circular imports
 setAuthFailureHandler(() => {
-  useAuthStore.getState().logout()
+  const hadAuthenticatedSession = window.sessionStorage.getItem('ai-job-search-authenticated') === '1'
+  window.sessionStorage.removeItem('ai-job-search-authenticated')
+  if (hadAuthenticatedSession) {
+    window.sessionStorage.setItem('ai-job-search-session-expired', '1')
+  }
+  useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false })
 })

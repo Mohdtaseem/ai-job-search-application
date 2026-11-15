@@ -8,7 +8,10 @@ This deploys the private GitHub copy to `/opt/ai-job-search`. It does not push t
 2. In the VM Network Security Group, allow inbound TCP 80 and 443. Restrict SSH (22) to your own IP.
 3. Connect to the VM using your own SSH client. Install Docker Engine and the Docker Compose plugin from Docker's official Ubuntu instructions.
 4. Create a read-only GitHub deploy key on the VM and add its public key to the **private deployment repository**. Clone that private repository into `/opt/ai-job-search`. Keep the existing local `origin` untouched; the VM's `origin` must be the private deployment repository.
-5. Create the production environment file on the VM using `deploy/production.env.example` as a reference. Keep it at `/opt/ai-job-search/.env`, set restrictive permissions (`chmod 600 .env`), and enter secrets directly on the VM. Do not copy `.env` into GitHub. Generate `POSTGRES_PASSWORD` as hexadecimal (for example `openssl rand -hex 32`) so it is safe inside the database URL. Generate a separate `SECRET_KEY` with `openssl rand -hex 32`. SMTP settings are optional; without SMTP_HOST and SMTP_FROM_EMAIL, email notifications are skipped.
+5. Create the production environment file on the VM using `deploy/production.env.example` as a reference. Keep it at `/opt/ai-job-search/.env`, set restrictive permissions (`chmod 600 .env`), and enter secrets directly on the VM. Do not copy `.env` into GitHub. Generate `POSTGRES_PASSWORD` as hexadecimal (for example `openssl rand -hex 32`) so it is safe inside the database URL. Generate a separate `SECRET_KEY` with `openssl rand -hex 32`.
+   - Password reset requires a working SMTP server. Set `SMTP_HOST`, `SMTP_PORT` (STARTTLS commonly uses 587), `SMTP_FROM_EMAIL`, and `SMTP_USE_TLS`. If authentication is required, set both `SMTP_USERNAME` and `SMTP_PASSWORD`; leave both empty when the server accepts unauthenticated delivery. Password reset requests return a safe configuration-unavailable response until the minimum SMTP settings are present. Keep SMTP credentials only in the VM's `.env`.
+   - Delivery runs in the background to keep registered and unregistered email responses identical. If a configured SMTP server rejects or cannot deliver a message, the API logs only a generic delivery failure (no recipient or reset link); the neutral page message means the request was accepted, not proof the message reached the inbox.
+   - Other email notifications remain optional. SMTP must support STARTTLS when `SMTP_USE_TLS=true`; implicit-TLS-only port 465 is not supported by this SMTP sender.
 6. Create the named external data volumes once, without deleting or pruning any existing volumes:
 
    ```sh
@@ -26,6 +29,8 @@ This deploys the private GitHub copy to `/opt/ai-job-search`. It does not push t
    ```
 
 Caddy listens on ports 80/443 and obtains/renews the Let's Encrypt certificate for `aijobsearch.me`; DNS and both inbound ports must be ready first. Persistent database, Redis, and uploads use external volumes. Never use `docker compose down -v` or `docker volume prune` for this deployment.
+
+The application startup migration advances Alembic to revision `009`, which adds `users.token_version` with a default of zero. This additive column lets successful password resets revoke existing access and refresh JWTs. It does not delete or rewrite user rows. Do not manually reset the database.
 
 ## Optional GitHub Actions deployment
 

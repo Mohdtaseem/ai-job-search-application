@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { ArrowLeft, Award, Brain, Briefcase, Check, Clock3, ExternalLink, FileText, MapPin, Send, Sparkles, Zap } from 'lucide-react'
+import { ArrowLeft, Award, Brain, Briefcase, Check, Clock3, FileText, MapPin, Send, Sparkles, Zap } from 'lucide-react'
 import { toast } from 'react-hot-toast'
 import { api, pollTaskStatus, autoApplyApi } from '../lib/api'
 import { Button } from '../components/ui/Button'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/Card'
 import { Badge } from '../components/ui/Badge'
+import { ApplicationLinks } from '../components/jobs/ApplicationLinks'
 import type { Job, SavedJob } from '../types'
 
 type RankBreakdown = Pick<SavedJob, 'overall_score' | 'verdict' | 'technical_score' | 'experience_score' | 'behavioral_score' | 'career_score' | 'strengths' | 'gaps'>
@@ -232,7 +233,7 @@ export function JobDetailPage() {
               <Button variant="outline" onClick={() => void generateDocument('cover')} loading={action === 'cover'}><Sparkles className="h-4 w-4" /> Generate Cover Letter</Button>
               <Button onClick={() => void applyToJob()} loading={action === 'apply'}><Send className="h-4 w-4" /> Apply</Button>
               {savedJob && breakdown.overall_score != null && <Button variant="secondary" onClick={() => void triggerAutoApply()} loading={action === 'auto_apply'}><Zap className="h-4 w-4" /> Auto-Apply</Button>}
-              <a href={job.url} target="_blank" rel="noreferrer"><Button variant="ghost"><ExternalLink className="h-4 w-4" /> Application URL</Button></a>
+              <ApplicationLinks rawData={job.raw_data} />
             </div>
           </CardContent>
         </Card>

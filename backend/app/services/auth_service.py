@@ -10,6 +10,11 @@ from app.models.user import User
 from app.schemas.auth import UserRegister, UserLogin
 
 
+def _current_token_version(user: User) -> int:
+    value = getattr(user, "token_version", 0)
+    return value if isinstance(value, int) and value >= 0 else 0
+
+
 class AuthService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -45,7 +50,7 @@ class AuthService:
         user.last_login = datetime.now(timezone.utc)
         await self.db.commit()
 
-        return create_token_pair(str(user.id))
+        return create_token_pair(str(user.id), _current_token_version(user))
 
     async def refresh_token(self, refresh_token: str) -> dict:
         from app.core.security import decode_token, create_access_token
@@ -64,7 +69,10 @@ class AuthService:
         if not user or not user.is_active:
             raise ValueError("User not found or inactive")
 
-        access_token = create_access_token({"sub": str(user.id)})
+        if payload.get("ver", 0) != _current_token_version(user):
+            raise ValueError("Invalid refresh token")
+
+        access_token = create_access_token({"sub": str(user.id), "ver": _current_token_version(user)})
         return {
             "access_token": access_token,
             "refresh_token": refresh_token,

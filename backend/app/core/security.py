@@ -47,10 +47,10 @@ def create_refresh_token(data: dict, expires_delta: Optional[timedelta] = None) 
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=ALGORITHM)
 
 
-def create_token_pair(user_id: str) -> dict:
+def create_token_pair(user_id: str, token_version: int = 0) -> dict:
     """Create access and refresh token pair."""
-    access_token = create_access_token({"sub": user_id})
-    refresh_token = create_refresh_token({"sub": user_id})
+    access_token = create_access_token({"sub": user_id, "ver": token_version})
+    refresh_token = create_refresh_token({"sub": user_id, "ver": token_version})
     return {
         "access_token": access_token,
         "refresh_token": refresh_token,

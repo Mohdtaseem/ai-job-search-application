@@ -111,19 +111,19 @@ def run_migrations() -> None:
         has_core_tables = bool(core_tables & set(existing_tables))
 
         if has_core_tables and not current_version:
-            # Tables exist but no alembic_version - stamp the database
-            print("Core tables exist but no alembic_version, stamping database with current migration version")
+            # Legacy create_all databases represent the pre-009 schema. Stamp at
+            # 008 so the additive auth-session migration still runs below.
+            print("Core tables exist but no alembic_version, stamping at revision 008")
             stamp_result = subprocess.run(
-                ["alembic", "-c", "/app/alembic.ini", "stamp", "head"],
+                ["alembic", "-c", "/app/alembic.ini", "stamp", "008"],
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
             if stamp_result.returncode == 0:
-                print("Database stamped successfully")
+                print("Database stamped at revision 008")
             else:
-                print(f"Stamp failed: {stamp_result.stderr}")
-            return
+                raise RuntimeError("Unable to initialize the database migration version")
 
         # Always run alembic upgrade head to apply any pending migrations
         # This handles both fresh databases and existing databases with new migrations
@@ -135,17 +135,21 @@ def run_migrations() -> None:
             timeout=120,
         )
         if result.returncode != 0:
-            print(f"Alembic migration failed: {result.stderr}")
-            # Don't fail startup for migration errors in development - log and continue
-            # In production, you may want to raise
+            raise RuntimeError("Alembic upgrade failed")
         else:
             print("Database migrations completed successfully")
     except subprocess.TimeoutExpired:
         print("Alembic migration timed out")
+        if settings.ENVIRONMENT == "production":
+            raise RuntimeError("Database migration timed out; application startup aborted") from None
     except FileNotFoundError:
         print("Alembic not found, skipping migrations (using init_db fallback)")
-    except Exception as e:
-        print(f"Migration error: {e}")
+        if settings.ENVIRONMENT == "production":
+            raise RuntimeError("Alembic is required in production; application startup aborted") from None
+    except Exception:
+        if settings.ENVIRONMENT == "production":
+            raise RuntimeError("Database migration failed; application startup aborted") from None
+        print("Database migration failed; continuing in non-production")
     finally:
         sync_engine.dispose()
 

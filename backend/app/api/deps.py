@@ -72,6 +72,10 @@ async def get_current_user(
     if not user:
         raise credentials_exception
 
+    token_version = getattr(user, "token_version", 0)
+    if not isinstance(token_version, int) or payload.get("ver", 0) != token_version:
+        raise credentials_exception
+
     return user
 
 

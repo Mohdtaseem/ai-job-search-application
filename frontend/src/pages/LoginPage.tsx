@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
@@ -22,6 +22,13 @@ export function LoginPage() {
   const [error, setError] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
 
+  useEffect(() => {
+    if (window.sessionStorage.getItem('ai-job-search-session-expired') === '1') {
+      window.sessionStorage.removeItem('ai-job-search-session-expired')
+      setError('Your session expired. Please sign in again.')
+    }
+  }, [])
+
   const {
     register,
     handleSubmit,
@@ -42,7 +49,15 @@ export function LoginPage() {
       await login(data.email, data.password)
       navigate('/')
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Login failed'
+      const status = (err as { response?: { status?: number } })?.response?.status
+      const hasResponse = Boolean((err as { response?: unknown })?.response)
+      const message = status === 401
+        ? 'Incorrect email or password. Please try again.'
+        : status === 403
+          ? 'This account cannot sign in. Please contact support.'
+          : !hasResponse
+            ? 'Could not connect to the sign-in service. Check your connection and try again.'
+            : 'Sign-in is temporarily unavailable. Please try again later.'
       setError(message)
     } finally {
       setIsLoading(false)
@@ -84,6 +99,12 @@ export function LoginPage() {
               error={errors.password?.message}
               {...register('password')}
             />
+
+            <div className="-mt-2 flex justify-end">
+              <Link to="/forgot-password" className="text-sm font-medium underline-offset-2 hover:underline" style={{ color: 'var(--accent-blue)' }}>
+                Forgot Password?
+              </Link>
+            </div>
 
             <Button type="submit" className="w-full" size="lg" loading={isLoading}>
               Sign in

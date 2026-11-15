@@ -96,8 +96,8 @@ class TestMigrationLogic:
             assert "head" in call_args
 
     @pytest.mark.asyncio
-    async def test_run_migrations_stamps_when_tables_exist_no_version(self):
-        """Test that run_migrations stamps when tables exist but no alembic_version."""
+    async def test_run_migrations_stamps_legacy_schema_then_applies_new_migrations(self):
+        """Legacy schemas start at 008 so the additive current migration is applied."""
         from app.main import run_migrations
         from sqlalchemy import create_engine, inspect
 
@@ -127,12 +127,10 @@ class TestMigrationLogic:
 
             run_migrations()
 
-            # Should call alembic stamp head (not upgrade)
-            mock_subprocess.assert_called()
-            call_args = mock_subprocess.call_args[0][0]
-            assert "alembic" in call_args
-            assert "stamp" in call_args
-            assert "head" in call_args
+            calls = [call.args[0] for call in mock_subprocess.call_args_list]
+            assert len(calls) == 2
+            assert calls[0] == ["alembic", "-c", "/app/alembic.ini", "stamp", "008"]
+            assert calls[1] == ["alembic", "-c", "/app/alembic.ini", "upgrade", "head"]
 
 
 class TestAuthRefreshEndpoint:

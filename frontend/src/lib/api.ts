@@ -30,9 +30,18 @@ api.interceptors.response.use(
   (response) => response,
   async (error) => {
     const originalRequest = error.config
+    const publicAuthPaths = [
+      '/auth/login',
+      '/auth/register',
+      '/auth/logout',
+      '/auth/refresh',
+      '/auth/password-reset/request',
+      '/auth/password-reset/confirm',
+    ]
+    const isPublicAuthRequest = publicAuthPaths.some((path) => originalRequest?.url?.includes(path))
 
     // Only retry on 401 from original request, and only once
-    if (error.response?.status === 401 && !originalRequest._retry) {
+    if (error.response?.status === 401 && !isPublicAuthRequest && originalRequest && !originalRequest._retry) {
       // Never attempt refresh for the refresh endpoint itself
       if (originalRequest.url?.includes('/auth/refresh')) {
         return Promise.reject(error)

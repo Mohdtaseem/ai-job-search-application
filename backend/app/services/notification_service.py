@@ -27,6 +27,43 @@ def _send_submission_email(recipient: str, title: str, company: str) -> None:
         smtp.send_message(message)
 
 
+def smtp_is_configured() -> bool:
+    """Return whether the minimum safe SMTP settings are present and coherent."""
+    settings = get_settings()
+    return bool(
+        settings.SMTP_HOST.strip()
+        and settings.SMTP_FROM_EMAIL.strip()
+        and 1 <= settings.SMTP_PORT <= 65535
+        and (bool(settings.SMTP_USERNAME) == bool(settings.SMTP_PASSWORD))
+    )
+
+
+def _send_password_reset_email(recipient: str, reset_url: str) -> None:
+    settings = get_settings()
+    message = EmailMessage()
+    message["Subject"] = "Reset your AI Job Search password"
+    message["From"] = settings.SMTP_FROM_EMAIL
+    message["To"] = recipient
+    message.set_content(
+        "We received a request to reset the password for your AI Job Search account.\n\n"
+        f"Use this one-time link within 30 minutes:\n{reset_url}\n\n"
+        "If you did not request this, you can ignore this email. Your password will not change."
+    )
+    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as smtp:
+        if settings.SMTP_USE_TLS:
+            smtp.starttls()
+        if settings.SMTP_USERNAME:
+            smtp.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
+        smtp.send_message(message)
+
+
+async def send_password_reset_email(recipient: str, reset_url: str) -> None:
+    """Send a reset link without logging its recipient or token-bearing URL."""
+    if not smtp_is_configured():
+        raise RuntimeError("Password reset email is not configured")
+    await asyncio.to_thread(_send_password_reset_email, recipient, reset_url)
+
+
 async def notify_application_submitted(user: User, application: Application) -> bool:
     """Send a notification if SMTP is configured; return whether it was sent."""
     settings = get_settings()

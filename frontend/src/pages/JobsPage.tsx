@@ -7,9 +7,10 @@ import { Button } from '../components/ui/Button'
 import { Input } from '../components/ui/Input'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '../components/ui/Card'
 import { Badge } from '../components/ui/Badge'
+import { ApplicationLinks } from '../components/jobs/ApplicationLinks'
 import { Select } from '../components/ui/Select'
 import { clsx } from 'clsx'
-import { Plus, Search, Brain, Trash2, Star, ExternalLink, Loader2, Send, FileText, Filter, X, Sparkles, Upload } from 'lucide-react'
+import { Plus, Search, Brain, Trash2, Star, Loader2, Send, FileText, Filter, X, Sparkles, Upload } from 'lucide-react'
 import { toast } from 'react-hot-toast'
 import type { SavedJob } from '../types'
 
@@ -393,7 +394,7 @@ export function JobsPage() {
             <h1 className="page-title">Jobs</h1>
             <p className="page-description">Find recent roles matched to your profile and manage applications</p>
             <p className="mt-1 text-xs" style={{ color: 'var(--text-tertiary)' }}>
-              Discover Jobs searches LinkedIn, Indeed, Naukri, Glassdoor, Wellfound, and Monster for roles matching your profile.
+              Discover Jobs searches Google Jobs for profile-matched roles with LinkedIn and Indeed application links.
             </p>
             <p className="text-xs" style={{ color: 'var(--text-tertiary)' }}>
               Search results link to the job board. Applications on LinkedIn and Indeed must be submitted there unless an approved integration is configured.
@@ -628,19 +629,12 @@ export function JobsPage() {
                                   <Button variant="outline" size="sm" onClick={() => handleApply(job)}>
                                     Apply
                                   </Button>
-                                  {job.job?.url && (
-                                    <a href={job.job.url} target="_blank" rel="noopener noreferrer" className="p-2 rounded-lg transition-colors" style={{
-                                      color: 'var(--accent-blue)',
-                                      background: 'transparent'
-                                    }}>
-                                      <ExternalLink className="h-4 w-4" style={{ color: 'inherit' }} />
-                                    </a>
-                                  )}
                                   <Button variant="ghost" size="sm" onClick={() => handleUnsaveJob(job.id)}>
                                     <Trash2 className="h-4 w-4" />
                                   </Button>
                                 </div>
                               </div>
+                              {job.job && <ApplicationLinks rawData={job.job.raw_data} compact />}
                               {job.notes && (
                                 <p className="mt-3 text-sm break-words p-3 rounded-lg" style={{
                                   color: 'var(--text-secondary)',

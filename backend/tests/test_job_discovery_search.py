@@ -129,7 +129,7 @@ class TestDiscoverFromSearch:
                     "company_name": "TechCorp",
                     "location": "Remote",
                     "description": "We are looking for a Senior Python Developer...",
-                    "apply_link": "https://techcorp.com/jobs/123",
+                    "apply_options": [{"title": "LinkedIn", "link": "https://linkedin.com/jobs/view/123"}],
                     "via": "LinkedIn",
                     "extensions": ["Full-time", "Remote"],
                     "job_id": "job_123",
@@ -139,7 +139,7 @@ class TestDiscoverFromSearch:
                     "company_name": "StartupInc",
                     "location": "San Francisco, CA",
                     "description": "Join our team as a React Engineer...",
-                    "apply_link": "https://startupinc.com/jobs/456",
+                    "apply_options": [{"title": "Indeed", "link": "https://indeed.com/viewjob?jk=456"}],
                     "via": "Indeed",
                     "extensions": ["Full-time"],
                     "job_id": "job_456",
@@ -168,8 +168,8 @@ class TestDiscoverFromSearch:
             assert jobs[0].title == "Senior Python Developer"
             assert jobs[0].company == "TechCorp"
             assert jobs[0].location == "Remote"
-            assert jobs[0].url == "https://techcorp.com/jobs/123"
-            assert jobs[0].portal == "Test Search"
+            assert jobs[0].url == "https://linkedin.com/jobs/view/123"
+            assert jobs[0].portal == "linkedin"
             assert jobs[1].title == "React Frontend Engineer"
             assert jobs[1].company == "StartupInc"
 
@@ -294,14 +294,14 @@ class TestDiscoverFromSearch:
                     "company_name": "ValidCorp",
                     "location": "Remote",
                     "description": "Valid job",
-                    "apply_link": "https://validcorp.com/job/1",
+                    "apply_options": [{"title": "LinkedIn", "link": "https://linkedin.com/jobs/view/1"}],
                 },
                 {
                     "title": "Invalid URL Job",
                     "company_name": "InvalidCorp",
                     "location": "Remote",
                     "description": "Job with bad URL",
-                    "apply_link": "not-a-valid-url",
+                    "apply_options": [{"title": "LinkedIn", "link": "not-a-valid-url"}],
                 },
                 {
                     "title": "Missing URL Job",
@@ -324,7 +324,7 @@ class TestDiscoverFromSearch:
 
             jobs = await service._discover_from_search(job_source_search)
 
-            # Only the valid job should be returned
+            # Only the job with a supported provider URL should be returned.
             assert len(jobs) == 1
             assert jobs[0].title == "Valid Job"
 
@@ -338,7 +338,7 @@ class TestDiscoverFromSearch:
 
         existing_job = Job(
             id=uuid4(),
-            url="https://techcorp.com/jobs/123",
+            url="https://linkedin.com/jobs/view/123",
             title="Existing Job",
             company="TechCorp",
         )
@@ -350,7 +350,7 @@ class TestDiscoverFromSearch:
                     "company_name": "TechCorp",
                     "location": "Remote",
                     "description": "We are looking for a Senior Python Developer...",
-                    "apply_link": "https://techcorp.com/jobs/123",
+                    "apply_options": [{"title": "LinkedIn", "link": "https://linkedin.com/jobs/view/123"}],
                 },
             ]
         }
@@ -385,7 +385,7 @@ class TestDiscoverFromSearch:
                     "company_name": "TechCorp",
                     "location": "Remote",
                     "description": "We are looking for a Senior Python Developer with React and AWS experience...",
-                    "apply_link": "https://techcorp.com/jobs/123",
+                    "apply_options": [{"title": "Indeed", "link": "https://indeed.com/viewjob?jk=123"}],
                 },
             ]
         }
@@ -426,7 +426,7 @@ class TestDiscoverFromSearch:
         serpapi_response = {
             "jobs_results": [
                 {"title": f"Job {i}", "company_name": f"Company {i}", "location": "Remote",
-                 "description": "Desc", "apply_link": f"https://company{i}.com/job"}
+                 "description": "Desc", "apply_options": [{"title": "Indeed", "link": f"https://indeed.com/viewjob?jk={i}"}]}
                 for i in range(5)
             ]
         }
@@ -461,7 +461,7 @@ class TestExtractJobsFromSerpapiResponse:
                     "company_name": "TechCorp",
                     "location": "Remote",
                     "description": "Python job",
-                    "apply_link": "https://techcorp.com/job/1",
+                    "apply_options": [{"title": "LinkedIn", "link": "https://linkedin.com/jobs/view/1"}],
                     "via": "LinkedIn",
                     "extensions": ["Full-time"],
                     "job_id": "123",
@@ -474,7 +474,7 @@ class TestExtractJobsFromSerpapiResponse:
         assert len(jobs) == 1
         assert jobs[0]["title"] == "Python Developer"
         assert jobs[0]["company_name"] == "TechCorp"
-        assert jobs[0]["url"] == "https://techcorp.com/job/1"
+        assert jobs[0]["url"] == "https://linkedin.com/jobs/view/1"
 
     def test_missing_jobs_results_key(self, mock_db, job_source_search):
         """Test handling of response without jobs_results key."""
@@ -502,9 +502,9 @@ class TestExtractJobsFromSerpapiResponse:
 
         data = {
             "jobs_results": [
-                {"title": "Valid Job", "company_name": "Corp", "location": "Remote", "description": "", "apply_link": "https://corp.com/job"},
+                {"title": "Valid Job", "company_name": "Corp", "location": "Remote", "description": "", "apply_options": [{"title": "LinkedIn", "link": "https://linkedin.com/jobs/view/1"}]},
                 "not a dict",
-                {"title": "Another Valid", "company_name": "Corp2", "location": "Remote", "description": "", "apply_link": "https://corp2.com/job"},
+                {"title": "Another Valid", "company_name": "Corp2", "location": "Remote", "description": "", "apply_options": [{"title": "Indeed", "link": "https://indeed.com/viewjob?jk=2"}]},
             ]
         }
 

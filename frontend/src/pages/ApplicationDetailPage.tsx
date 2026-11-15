@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { ArrowLeft, Briefcase, CalendarDays, CheckCircle2, Clock3, Download, ExternalLink, FileText, MapPin, MessageSquare, RefreshCw, Sparkles, Building2, Users, Bell, FileCheck, History, Zap, AlertCircle, Send } from 'lucide-react'
+import { ArrowLeft, CalendarDays, CheckCircle2, Clock3, Download, FileText, MapPin, MessageSquare, RefreshCw, Sparkles, Building2, Users, Bell, FileCheck, History, Zap, AlertCircle, Send } from 'lucide-react'
 import { toast } from 'react-hot-toast'
 import { api, pollTaskStatus, autoApplyApi } from '../lib/api'
 import { Button } from '../components/ui/Button'
@@ -13,6 +13,7 @@ import { ContactsPanel } from '../components/applications/ContactsPanel'
 import { RemindersPanel } from '../components/applications/RemindersPanel'
 import { ChecklistPanel } from '../components/applications/ChecklistPanel'
 import { HistoryPanel } from '../components/applications/HistoryPanel'
+import { ApplicationLinks } from '../components/jobs/ApplicationLinks'
 
 const statusLabels: Record<ApplicationStatus, string> = {
   draft: 'Draft',
@@ -307,7 +308,7 @@ export function ApplicationDetailPage() {
               </div>
             </div>
             <div className="mt-5 flex flex-wrap gap-2">
-              {job?.url && <a href={job.url} target="_blank" rel="noreferrer"><Button variant="outline" size="sm"><ExternalLink className="h-4 w-4" /> View Job</Button></a>}
+              {job && <ApplicationLinks rawData={job.raw_data} compact />}
               <Button size="sm" onClick={() => void generateDocuments()} loading={action === 'documents'}><FileText className="h-4 w-4" /> Generate Documents</Button>
               <Button size="sm" variant="outline" onClick={() => void generateInterviewPrep()} loading={action === 'prep'}><Sparkles className="h-4 w-4" /> Interview Preparation</Button>
             </div>
@@ -386,7 +387,7 @@ export function ApplicationDetailPage() {
                   <CardContent className="space-y-4 text-sm">
                     <div><p className="text-xs font-medium uppercase tracking-wide" style={{ color: 'var(--text-tertiary)' }}>Submission status</p><p className="mt-1 font-medium" style={{ color: 'var(--text-primary)' }}>{statusLabels[application.status]}</p></div>
                     <div><p className="text-xs font-medium uppercase tracking-wide" style={{ color: 'var(--text-tertiary)' }}>ATS / Portal</p><p className="mt-1" style={{ color: 'var(--text-secondary)' }}>{job?.portal || 'Not recorded'}</p></div>
-                    <div><p className="text-xs font-medium uppercase tracking-wide" style={{ color: 'var(--text-tertiary)' }}>Application URL</p>{job?.url ? <a className="mt-1 inline-block break-all underline" href={job.url} target="_blank" rel="noreferrer" style={{ color: 'var(--accent-blue)' }}>{job.url}</a> : <p className="mt-1" style={{ color: 'var(--text-secondary)' }}>Not recorded</p>}</div>
+                    <div><p className="text-xs font-medium uppercase tracking-wide" style={{ color: 'var(--text-tertiary)' }}>Supported application links</p>{job ? <ApplicationLinks rawData={job.raw_data} compact /> : <p className="mt-1" style={{ color: 'var(--text-secondary)' }}>Not recorded</p>}</div>
                     <div className="flex items-start gap-2 rounded-lg p-3 text-xs leading-5" style={{ backgroundColor: 'rgba(59, 130, 246, 0.08)', color: 'var(--text-secondary)' }}>
                       <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" style={{ color: 'var(--accent-blue)' }} />
                       <p>{manualActionNote
@@ -401,7 +402,6 @@ export function ApplicationDetailPage() {
                 <Card variant="glass-panel">
                   <CardHeader><CardTitle>Quick actions</CardTitle></CardHeader>
                   <CardContent className="flex flex-col gap-2">
-                    {job?.url && <a href={job.url} target="_blank" rel="noreferrer"><Button variant="outline" className="w-full"><Briefcase className="h-4 w-4" /> View Job</Button></a>}
                     <Button variant="outline" className="w-full" onClick={() => void generateDocuments()} loading={action === 'documents'}><FileText className="h-4 w-4" /> Generate Documents</Button>
                     <Button variant="outline" className="w-full" onClick={() => void generateInterviewPrep()} loading={action === 'prep'}><Sparkles className="h-4 w-4" /> Interview Preparation</Button>
                     {documents.length > 0 && <Button variant="outline" className="w-full" onClick={() => void Promise.all(documents.map(downloadDocument))}><Download className="h-4 w-4" /> Download Documents</Button>}

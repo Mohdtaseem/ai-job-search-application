@@ -1,15 +1,66 @@
 """Authentication API routes."""
-from fastapi import APIRouter, Depends, HTTPException, status, Response, Request
+import ipaddress
+import logging
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status, Response, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db, get_current_user, get_current_active_user
-from app.schemas.auth import UserRegister, UserLogin, UserResponse, RefreshTokenRequest
+from app.schemas.auth import (
+    UserRegister,
+    UserLogin,
+    UserResponse,
+    RefreshTokenRequest,
+    PasswordResetRequest,
+    PasswordResetConfirm,
+)
 from app.models.user import User
 from app.services.auth_service import AuthService
 from app.core.config import get_settings
+from app.services.notification_service import send_password_reset_email, smtp_is_configured
+from app.services.password_reset_service import (
+    PasswordResetService,
+    password_reset_confirm_is_limited,
+    password_reset_request_is_limited,
+)
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 settings = get_settings()
+logger = logging.getLogger(__name__)
+PASSWORD_RESET_NEUTRAL_MESSAGE = "If an account exists for that email, reset instructions will be sent shortly."
+
+
+def _client_ip(request: Request) -> str:
+    """Use the rightmost public forwarded address supplied by the trusted proxy chain."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    for value in reversed(forwarded.split(",")):
+        try:
+            address = ipaddress.ip_address(value.strip())
+            if address.is_global:
+                return address.compressed
+        except ValueError:
+            continue
+    return request.client.host if request.client else "unknown"
+
+
+def _frontend_origin() -> str:
+    configured = settings.APP_DOMAIN.strip().rstrip("/")
+    if settings.ENVIRONMENT != "production" and configured in {"localhost", "127.0.0.1"}:
+        return "http://localhost:5173"
+    if configured.startswith(("https://", "http://")):
+        return configured
+    if not configured:
+        raise RuntimeError("Application domain is not configured")
+    scheme = "https" if settings.ENVIRONMENT == "production" else "http"
+    return f"{scheme}://{configured}"
+
+
+async def _deliver_password_reset_email(email: str, reset_url: str) -> None:
+    try:
+        await send_password_reset_email(email, reset_url)
+    except Exception:
+        # Do not include recipient, token-bearing URL, credentials, or SMTP reply.
+        logger.error("Password reset email delivery failed")
 
 # Cookie settings
 COOKIE_SETTINGS = {
@@ -77,6 +128,82 @@ async def login(
     set_auth_cookies(response, tokens["access_token"], tokens["refresh_token"])
 
     return {"message": "Login successful"}
+
+
+@router.post("/password-reset/request", status_code=status.HTTP_202_ACCEPTED)
+async def request_password_reset(
+    payload: PasswordResetRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """Request a reset link without exposing whether an account exists."""
+    if not smtp_is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password reset email is not configured. Please contact support.",
+        )
+    try:
+        from app.worker import get_redis_pool
+
+        redis = await get_redis_pool()
+        client_ip = _client_ip(request)
+        limited = await password_reset_request_is_limited(redis, client_ip, str(payload.email))
+        if not limited:
+            reset_service = PasswordResetService(db, redis)
+            reset_request = await reset_service.create_reset_token(str(payload.email))
+            if reset_request:
+                email, token = reset_request
+                # URL fragments are not sent in HTTP requests or proxy access logs.
+                reset_url = f"{_frontend_origin()}/reset-password#token={token}"
+                background_tasks.add_task(_deliver_password_reset_email, email, reset_url)
+    except RuntimeError:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password reset is temporarily unavailable. Please try again later.",
+        ) from None
+    except Exception:
+        logger.error("Password reset request could not be processed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password reset is temporarily unavailable. Please try again later.",
+        ) from None
+    return {"message": PASSWORD_RESET_NEUTRAL_MESSAGE}
+
+
+@router.post("/password-reset/confirm")
+async def confirm_password_reset(
+    payload: PasswordResetConfirm,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Consume a one-time reset token and revoke every existing user JWT."""
+    try:
+        from app.worker import get_redis_pool
+
+        redis = await get_redis_pool()
+        if await password_reset_confirm_is_limited(redis, _client_ip(request)):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many password reset attempts. Please try again later.",
+            )
+        reset_service = PasswordResetService(db, redis)
+        changed = await reset_service.reset_password(payload.token, payload.new_password)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.error("Password reset confirmation could not be processed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Password reset is temporarily unavailable. Please try again later.",
+        ) from None
+
+    if not changed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This reset link is invalid or expired. Request a new one and try again.",
+        )
+    return {"message": "Password reset successfully. Please sign in with your new password."}
 
 
 @router.post("/refresh")

@@ -41,9 +41,13 @@ class TestSerpAPIResponseParsing:
                     "company_name": "TechCorp Inc",
                     "location": "San Francisco, CA",
                     "description": "We are looking for a Senior Python Developer...",
-                    "apply_link": "https://example.com/jobs/123",
+                    "apply_options": [
+                        {"title": "Indeed", "link": "https://www.indeed.com/viewjob?jk=123"},
+                        {"title": "LinkedIn", "link": "https://www.linkedin.com/jobs/view/123"},
+                        {"title": "Glassdoor", "link": "https://www.glassdoor.com/job/123"},
+                    ],
                     "link": "https://example.com/jobs/123",
-                    "share_link": "https://example.com/share/123",
+                    "share_link": "https://www.google.com/goto?url=https://www.indeed.com/viewjob?jk=123",
                     "via": "Google Jobs",
                     "extensions": ["Full-time", "Remote"],
                     "job_id": "abc123",
@@ -53,8 +57,8 @@ class TestSerpAPIResponseParsing:
                     "company_name": "StartupXYZ",
                     "location": "Remote",
                     "description": "Backend Engineer needed...",
-                    "apply_link": "https://startupxyz.com/careers/456",
-                    "via": "LinkedIn",
+                    "apply_options": [{"title": "Indeed", "link": "https://indeed.com/viewjob?jk=456"}],
+                    "via": "Google Jobs",
                     "extensions": ["Full-time"],
                     "job_id": "def456",
                 },
@@ -67,10 +71,15 @@ class TestSerpAPIResponseParsing:
         assert jobs[0]["title"] == "Senior Python Developer"
         assert jobs[0]["company_name"] == "TechCorp Inc"
         assert jobs[0]["location"] == "San Francisco, CA"
-        assert jobs[0]["url"] == "https://example.com/jobs/123"
+        assert jobs[0]["url"] == "https://www.linkedin.com/jobs/view/123"
+        assert jobs[0]["application_options"] == [
+            {"provider": "LinkedIn", "url": "https://www.linkedin.com/jobs/view/123"},
+            {"provider": "Indeed", "url": "https://www.indeed.com/viewjob?jk=123"},
+        ]
         assert jobs[0]["via"] == "Google Jobs"
         assert jobs[1]["title"] == "Backend Engineer"
         assert jobs[1]["company_name"] == "StartupXYZ"
+        assert jobs[1]["url"] == "https://indeed.com/viewjob?jk=456"
 
     def test_extract_jobs_from_google_jobs_empty(self):
         """Test parsing empty Google Jobs response."""
@@ -91,6 +100,167 @@ class TestSerpAPIResponseParsing:
         assert not self.service._url_matches_domain("https://example.com/jobs/indeed.com", "indeed.com")
         assert not self.service._url_matches_domain("https://indeed.com.example.org/viewjob", "indeed.com")
         assert not self.service._url_matches_domain("not a URL", "indeed.com")
+
+    @pytest.mark.parametrize(
+        ("option", "provider"),
+        [
+            ({"title": "LinkedIn", "link": "https://uk.linkedin.com/jobs/view/12"}, "LinkedIn"),
+            ({"title": "Indeed", "link": "https://indeed.com/viewjob?jk=12"}, "Indeed"),
+        ],
+    )
+    def test_google_jobs_accepts_linkedin_only_and_indeed_only(self, option, provider):
+        parsed = self.service._extract_jobs_from_google_jobs({"jobs_results": [{
+            "title": "Developer", "company_name": "Example Co", "apply_options": [option],
+        }]})
+        assert len(parsed) == 1
+        assert parsed[0]["application_options"] == [{"provider": provider, "url": option["link"]}]
+        assert parsed[0]["url"] == option["link"]
+
+    def test_google_jobs_rejects_unsupported_providers_and_redirects(self):
+        rejected_urls = [
+            "https://glassdoor.com/job/1", "https://naukri.com/job-listings/1",
+            "https://wellfound.com/jobs/1", "https://monster.com/job/1",
+            "https://jobrapido.com/job/1", "https://www.google.com/goto?url=https://indeed.com/viewjob",
+            "https://indeed.com.evil.example/viewjob", "https://notlinkedin.com/jobs/view/1",
+            "ftp://linkedin.com/jobs/view/1", "not a URL", "https://linkedin.com/jobs/search/?keywords=engineer",
+            "https://indeed.com/", "https://indeed.com:99999/viewjob?jk=bad-port",
+        ]
+        parsed = self.service._extract_jobs_from_google_jobs({"jobs_results": [
+            {"title": f"Rejected {index}", "apply_options": [{"title": "Apply", "link": url}]}
+            for index, url in enumerate(rejected_urls)
+        ]})
+        assert parsed == []
+
+    def test_google_jobs_skips_jobs_without_supported_options(self):
+        parsed = self.service._extract_jobs_from_google_jobs({"jobs_results": [
+            {"title": "No options", "share_link": "https://google.com/goto?job=1"},
+            {"title": "Unsupported only", "apply_options": [{"link": "https://glassdoor.com/job/1"}]},
+        ]})
+        assert parsed == []
+
+    def test_google_jobs_accepts_direct_supported_source_link_fallback(self):
+        parsed = self.service._extract_jobs_from_google_jobs({"jobs_results": [{
+            "title": "Direct Indeed job", "source_link": "https://ca.indeed.com/viewjob?jk=direct",
+            "share_link": "https://google.com/goto?job=1",
+        }]})
+        assert parsed[0]["url"] == "https://ca.indeed.com/viewjob?jk=direct"
+        assert parsed[0]["application_options"] == [{
+            "provider": "Indeed", "url": "https://ca.indeed.com/viewjob?jk=direct",
+        }]
+
+    def test_duplicate_google_jobs_merge_supported_options(self):
+        first = {"title": "Developer", "company_name": "Example Co", "job_id": "same-id",
+                 "apply_options": [{"title": "Indeed", "link": "https://indeed.com/viewjob?jk=1"}]}
+        second = {"title": "Developer", "company_name": "Example Co", "job_id": "same-id",
+                  "apply_options": [{"title": "LinkedIn", "link": "https://linkedin.com/jobs/view/1"}]}
+        parsed = self.service._extract_jobs_from_google_jobs({"jobs_results": [first, second]})
+        merged = self.service._deduplicate_supported_job_results(parsed)
+        assert len(merged) == 1
+        assert merged[0]["url"] == "https://linkedin.com/jobs/view/1"
+        assert merged[0]["application_options"] == [
+            {"provider": "LinkedIn", "url": "https://linkedin.com/jobs/view/1"},
+            {"provider": "Indeed", "url": "https://indeed.com/viewjob?jk=1"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_existing_job_merges_new_supported_options_without_losing_old_ones(self):
+        existing = Job(
+            id=uuid4(), url="https://indeed.com/viewjob?jk=old", title="Backend Engineer",
+            company="Example Co", raw_data={"application_options": [
+                {"provider": "Indeed", "url": "https://indeed.com/viewjob?jk=old"},
+            ]},
+        )
+        self.service._get_job_by_url = AsyncMock(side_effect=[None, existing])
+        self.service._create_provider_mapping = AsyncMock()
+
+        with patch("httpx.AsyncClient") as client_class, patch("app.services.job_discovery.settings") as mock_settings:
+            mock_settings.SERPAPI_KEY = "test-key"
+            client = AsyncMock()
+            client_class.return_value.__aenter__.return_value = client
+            client.get.return_value = MagicMock(status_code=200, json=lambda: {"jobs_results": [{
+                "title": "Backend Engineer", "company_name": "Example Co", "job_id": "same-job",
+                "apply_options": [
+                    {"title": "LinkedIn", "link": "https://linkedin.com/jobs/view/123"},
+                    {"title": "Indeed", "link": "https://indeed.com/viewjob?jk=old"},
+                ],
+            }]})
+            jobs = await self.service._discover_from_search(JobSource(
+                id=uuid4(), user_id=self.user_id, name="Google Jobs (profile)",
+                source_type=JobSourceType.SEARCH, url="https://serpapi.com/search",
+                params={"engine": "google_jobs"}, search_query="backend engineer jobs",
+                max_results=20, is_active=True,
+            ))
+
+        assert jobs == [existing]
+        assert existing.raw_data["application_options"] == [
+            {"provider": "LinkedIn", "url": "https://linkedin.com/jobs/view/123"},
+            {"provider": "Indeed", "url": "https://indeed.com/viewjob?jk=old"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_existing_profile_sources_are_reused_and_legacy_sources_deactivated(self):
+        profile = MagicMock(
+            linkedin_headline="Software Engineer", experience=[],
+            technical_skills=["Python", "React", "AWS"], location="Delhi",
+        )
+        unified = JobSource(
+            id=uuid4(), user_id=self.user_id, name="Google Jobs (profile)",
+            source_type=JobSourceType.SEARCH, url="https://serpapi.com/search",
+            params={"engine": "google"}, search_query="old query", max_results=20, is_active=False,
+        )
+        duplicate_unified = JobSource(
+            id=uuid4(), user_id=self.user_id, name="Google Jobs (profile)",
+            source_type=JobSourceType.SEARCH, url="https://serpapi.com/search",
+            params={"engine": "google"}, search_query="duplicate", max_results=20, is_active=True,
+        )
+        legacy_names = (
+            "LinkedIn Jobs (profile)", "Indeed Jobs (profile)", "Naukri Jobs (profile)",
+            "Glassdoor Jobs (profile)", "Wellfound Jobs (profile)", "Monster Jobs (profile)",
+        )
+        legacy = [JobSource(
+            id=uuid4(), user_id=self.user_id, name=name, source_type=JobSourceType.SEARCH,
+            url="https://serpapi.com/search", params={"engine": "google"}, is_active=True,
+        ) for name in legacy_names]
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = [unified, duplicate_unified, *legacy]
+        self.mock_db.execute.return_value = result
+        self.service.ai_integration = AsyncMock()
+        self.service.ai_integration.get_user_profile = AsyncMock(return_value=profile)
+
+        with patch("app.services.job_discovery.settings") as mock_settings:
+            mock_settings.SERPAPI_KEY = "test-key"
+            source, created = await self.service.ensure_profile_search_source()
+
+        assert source is unified
+        assert created is False
+        assert source.params == {"engine": "google_jobs", "location": "Delhi"}
+        assert source.search_query == "Software Engineer Python React AWS jobs"
+        assert source.is_active is True
+        assert duplicate_unified.is_active is False
+        assert all(not old_source.is_active for old_source in legacy)
+        self.mock_db.add.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_profile_source_is_created_once_when_no_unified_source_exists(self):
+        profile = MagicMock(
+            linkedin_headline="Backend Engineer", experience=[],
+            technical_skills=["Python", "PostgreSQL"], location=None,
+        )
+        result = MagicMock()
+        result.scalars.return_value.all.return_value = []
+        self.mock_db.execute.return_value = result
+        self.service.ai_integration = AsyncMock()
+        self.service.ai_integration.get_user_profile = AsyncMock(return_value=profile)
+
+        with patch("app.services.job_discovery.settings") as mock_settings:
+            mock_settings.SERPAPI_KEY = "test-key"
+            source, created = await self.service.ensure_profile_search_source()
+
+        assert created is True
+        assert source.name == "Google Jobs (profile)"
+        assert source.params == {"engine": "google_jobs"}
+        assert source.search_query == "Backend Engineer Python PostgreSQL jobs"
+        self.mock_db.add.assert_called_once_with(source)
 
     def test_extract_jobs_from_google_organic_linkedin(self):
         """Test parsing Google Web Search organic results for LinkedIn jobs."""
@@ -134,8 +304,8 @@ class TestSerpAPIResponseParsing:
         assert jobs[1]["company_name"] == "Microsoft"  # From rich_snippet
         assert jobs[1]["location"] == "Redmond, WA, US"  # From rich_snippet
 
-    def test_extract_jobs_from_google_organic_non_linkedin(self):
-        """Test parsing Google organic results from other job sites."""
+    def test_extract_jobs_from_google_organic_keeps_only_supported_application_hosts(self):
+        """Ignore unrelated career pages and retain the direct Indeed job URL."""
         serpapi_response = {
             "organic_results": [
                 {
@@ -164,11 +334,15 @@ class TestSerpAPIResponseParsing:
 
         jobs = self.service._extract_jobs_from_google_organic(serpapi_response)
 
-        assert len(jobs) == 2
-        assert jobs[0]["company_name"] == "TechCorp"
-        assert jobs[0]["location"] == "Austin, TX, US"
-        assert jobs[1]["company_name"] == "Unknown"  # No company in title/snippet
-        assert jobs[1]["via"] == "indeed.com"
+        assert len(jobs) == 1
+        assert jobs[0]["title"] == "Backend Engineer"
+        assert jobs[0]["url"] == "https://indeed.com/viewjob?jk=12345"
+        assert jobs[0]["application_options"] == [{
+            "provider": "Indeed", "url": "https://indeed.com/viewjob?jk=12345",
+        }]
+        assert jobs[0]["company_name"] == "Unknown"
+        assert jobs[0]["location"] == ""
+        assert jobs[0]["via"] == "Indeed"
 
     def test_extract_jobs_from_google_organic_filters_non_jobs(self):
         """Test that non-job results are filtered out."""
@@ -176,7 +350,7 @@ class TestSerpAPIResponseParsing:
             "organic_results": [
                 {
                     "title": "Python Developer at TechCorp",
-                    "link": "https://techcorp.com/careers/python-dev",
+                    "link": "https://www.linkedin.com/jobs/view/123",
                     "snippet": "TechCorp is hiring...",
                 },
                 {
@@ -199,10 +373,10 @@ class TestSerpAPIResponseParsing:
 
         jobs = self.service._extract_jobs_from_google_organic(serpapi_response)
 
-        # Should only keep the actual job posting
+        # Only supported provider hosts are eligible.
         assert len(jobs) == 1
         assert jobs[0]["title"] == "Python Developer at TechCorp"
-        assert jobs[0]["url"] == "https://techcorp.com/careers/python-dev"
+        assert jobs[0]["url"] == "https://www.linkedin.com/jobs/view/123"
 
     def test_extract_jobs_from_google_organic_invalid_urls(self):
         """Test that invalid URLs are filtered out."""
@@ -210,7 +384,7 @@ class TestSerpAPIResponseParsing:
             "organic_results": [
                 {
                     "title": "Valid Job",
-                    "link": "https://example.com/job/123",
+                    "link": "https://linkedin.com/jobs/view/123",
                     "snippet": "Valid job posting",
                 },
                 {
@@ -511,7 +685,7 @@ class TestJobDiscoveryIntegration:
                         "company_name": "TechCorp",
                         "location": "Remote",
                         "description": "Python Developer needed",
-                        "apply_link": "https://techcorp.com/jobs/1",
+                        "apply_options": [{"title": "LinkedIn", "link": "https://linkedin.com/jobs/view/1"}],
                         "via": "Google Jobs",
                     }
                 ]
@@ -698,7 +872,7 @@ class TestDuplicatePrevention:
 
         existing_job = Job(
             id=uuid4(),
-            url="https://example.com/job/123",
+            url="https://indeed.com/viewjob?jk=123",
             title="Existing Job",
             company="Existing Corp",
             scraped_at=datetime.now(),
@@ -719,7 +893,7 @@ class TestDuplicatePrevention:
                         "company_name": "Existing Corp",
                         "location": "Remote",
                         "description": "Existing job",
-                        "apply_link": "https://example.com/job/123",
+                        "apply_options": [{"title": "Indeed", "link": "https://indeed.com/viewjob?jk=123"}],
                     }
                 ]
             }

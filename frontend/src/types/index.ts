@@ -132,6 +132,7 @@ export interface Job {
   portal: string | null
   job_type: string | null
   description: string | null
+  raw_data?: Record<string, unknown>
   required_skills: string[]
   preferred_skills: string[]
   experience_years: number | null

@@ -59,7 +59,7 @@ class JobDiscoveryService:
         return list(result.scalars().all())
 
     async def ensure_profile_search_source(self) -> tuple[JobSource, bool]:
-        """Provision job-board-focused search sources from the candidate profile.
+        """Provision one structured Google Jobs search source from the candidate profile.
 
         The provider credential is configured once by the application operator; users
         only need a profile and the Discover action. Source rows remain user-scoped so
@@ -81,70 +81,59 @@ class JobDiscoveryService:
         if not query:
             raise ValueError("Add a job title or skills to your profile before searching.")
 
-        # Public URLs are found through the configured search provider. The app
-        # does not log into or automate actions on the job-board websites.
-        portals = [
-            ("LinkedIn", "linkedin.com", "linkedin.com/jobs/view"),
-            ("Indeed", "indeed.com", "indeed.com/viewjob"),
-            ("Naukri", "naukri.com", "naukri.com/job-listings"),
-            ("Glassdoor", "glassdoor.com", "glassdoor.com/job-listing"),
-            ("Wellfound", "wellfound.com", "wellfound.com/jobs"),
-            ("Monster", "monster.com", "monster.com/job-openings"),
-        ]
-        source_specs = [
-            {
-                "name": f"{name} Jobs (profile)",
-                "engine": "google",
-                "domain": domain,
-                "query": f"site:{path} {query} jobs",
-            }
-            for name, domain, path in portals
-        ]
+        # A single structured Google Jobs search avoids Google organic result
+        # redirects and lets us validate the actual provider application URLs.
+        source_specs = [{
+            "name": "Google Jobs (profile)",
+            "engine": "google_jobs",
+            "query": f"{query} jobs",
+        }]
+        legacy_source_names = (
+            "LinkedIn Jobs (profile)",
+            "Indeed Jobs (profile)",
+            "Naukri Jobs (profile)",
+            "Glassdoor Jobs (profile)",
+            "Wellfound Jobs (profile)",
+            "Monster Jobs (profile)",
+        )
         existing_result = await self.db.execute(
             select(JobSource).where(
                 JobSource.user_id == self.user_id,
                 JobSource.source_type == JobSourceType.SEARCH,
-                JobSource.name.in_([spec["name"] for spec in source_specs] + [
-                    "Google Jobs (profile)", "LinkedIn Jobs (profile)",
-                ]),
+                JobSource.name.in_([source_specs[0]["name"], *legacy_source_names]),
             )
         )
-        existing_by_name = {source.name: source for source in existing_result.scalars().all()}
-        sources = []
+        existing_sources = list(existing_result.scalars().all())
+        unified_sources = [source for source in existing_sources if source.name == source_specs[0]["name"]]
+        source = unified_sources[0] if unified_sources else None
         source_created = False
-        for spec in source_specs:
-            source = existing_by_name.get(spec["name"])
-            params = {
-                "engine": spec["engine"],
-                "portal_domain": spec["domain"],
-                **({"location": profile.location} if profile.location else {}),
-            }
-            if source is None:
-                source = JobSource(
-                    user_id=self.user_id,
-                    name=spec["name"],
-                    source_type=JobSourceType.SEARCH,
-                    url="https://serpapi.com/search",
-                    params=params,
-                    search_query=spec["query"],
-                    max_results=20,
-                    is_active=True,
-                )
-                self.db.add(source)
-                source_created = True
-            else:
-                source.is_active = True
-                source.params = params
-                source.search_query = spec["query"]
-            sources.append(source)
-        for legacy_name in ("Google Jobs (profile)", "LinkedIn Jobs (profile)"):
-            legacy = existing_by_name.get(legacy_name)
-            if legacy:
+        if source is None:
+            source = JobSource(
+                user_id=self.user_id,
+                name=source_specs[0]["name"],
+                source_type=JobSourceType.SEARCH,
+                url="https://serpapi.com/search",
+                params={},
+                search_query=source_specs[0]["query"],
+                max_results=20,
+                is_active=True,
+            )
+            self.db.add(source)
+            source_created = True
+        source.is_active = True
+        source.params = {
+            "engine": source_specs[0]["engine"],
+            **({"location": profile.location} if profile.location else {}),
+        }
+        source.search_query = source_specs[0]["query"]
+        for duplicate in unified_sources[1:]:
+            duplicate.is_active = False
+        for legacy in existing_sources:
+            if legacy.name in legacy_source_names:
                 legacy.is_active = False
         await self.db.commit()
-        for source in sources:
-            await self.db.refresh(source)
-        return sources[0], source_created
+        await self.db.refresh(source)
+        return source, source_created
 
     async def discover_jobs_from_source(self, source: JobSource) -> List[Job]:
         """Discover jobs from a single source."""
@@ -267,7 +256,6 @@ class JobDiscoveryService:
 
         # Check if SerpAPI key is configured
         serpapi_key = settings.SERPAPI_KEY
-        logger.info(f"[DEBUG] SerpAPI key configured: {bool(serpapi_key)}, length: {len(serpapi_key) if serpapi_key else 0}")
         if not serpapi_key:
             logger.error(f"SerpAPI key not configured for search source {source.name}")
             return jobs
@@ -323,46 +311,31 @@ class JobDiscoveryService:
                 if 'error' in data:
                     logger.error(f"[DEBUG] SerpAPI error in response: {data['error']}")
 
-            # Parse SerpAPI response based on engine
+            # Parse SerpAPI response based on engine. Every SerpAPI result must
+            # include a direct LinkedIn or Indeed application URL.
             job_list = self._extract_jobs_from_serpapi_response(data, engine)
-            # Google web search can return unrelated aggregators even when the
-            # query contains site:linkedin.com. Keep this source limited to real
-            # LinkedIn job detail pages so it is not mislabeled as LinkedIn data.
-            if re.search(r"site:\s*linkedin\.com/jobs", query, re.IGNORECASE):
-                job_list = [
-                    job_data for job_data in job_list
-                    if self._is_linkedin_job_url(
-                        job_data.get("url") or job_data.get("apply_link") or job_data.get("link") or ""
-                    )
-                ]
-            portal_domain = (source.params or {}).get("portal_domain")
-            if portal_domain:
-                job_list = [
-                    job_data for job_data in job_list
-                    if self._url_matches_domain(
-                        job_data.get("url") or job_data.get("apply_link") or job_data.get("link") or "",
-                        portal_domain,
-                    )
-                ]
+            job_list = self._deduplicate_supported_job_results(job_list)
             logger.info(f"[DEBUG] Extracted {len(job_list)} jobs from SerpAPI response")
 
             for job_data in job_list[:source.max_results or 20]:
-                job_url = job_data.get("url") or job_data.get("apply_link") or job_data.get("link")
-                logger.info(f"[DEBUG] Processing job: title={job_data.get('title')}, url={job_url}")
-                if not job_url:
-                    logger.info(f"[DEBUG] Skipping job - no URL found")
-                    continue
-
-                # Validate URL
-                if not self._is_valid_job_url(job_url):
-                    logger.info(f"[DEBUG] Skipping invalid job URL: {job_url}")
-                    continue
-
-                existing = await self._get_job_by_url(job_url)
+                application_options = job_data["application_options"]
+                job_url = job_data["url"]
+                existing = None
+                for option in application_options:
+                    existing = await self._get_job_by_url(option["url"])
+                    if existing:
+                        break
                 if existing:
-                    logger.info(f"[DEBUG] Skipping duplicate job URL: {job_url}")
-                    # Existing jobs must still flow through relevance filtering and
-                    # SavedJob creation for the user who just discovered them.
+                    existing_raw_data = dict(existing.raw_data or {})
+                    old_options = self._extract_supported_application_options(
+                        existing_raw_data.get("application_options") or existing_raw_data.get("apply_options") or [],
+                        fallback_urls=[existing.url],
+                    )
+                    merged_options = self._merge_application_options(old_options, application_options)
+                    if existing_raw_data.get("application_options") != merged_options or "apply_options" in existing_raw_data:
+                        existing_raw_data["application_options"] = merged_options
+                        existing_raw_data.pop("apply_options", None)
+                        existing.raw_data = existing_raw_data
                     jobs.append(existing)
                     continue
 
@@ -372,7 +345,7 @@ class JobDiscoveryService:
                     company=job_data.get("company_name", "Unknown"),
                     location=job_data.get("location", ""),
                     description=job_data.get("description", ""),
-                    portal=source.name.removesuffix(" Jobs (profile)"),
+                    portal=application_options[0]["provider"].lower(),
                     scraped_at=datetime.now(),
                     raw_data={**job_data, "source_type": source.source_type},
                 )
@@ -442,8 +415,105 @@ class JobDiscoveryService:
             logger.warning(f"Unsupported SerpAPI engine: {engine}, defaulting to google_jobs parser")
             return self._extract_jobs_from_google_jobs(data)
 
+    @staticmethod
+    def _provider_for_application_url(url: Optional[str]) -> Optional[str]:
+        """Return the allowed provider only for a direct HTTP(S) provider URL."""
+        if not isinstance(url, str) or not url.strip():
+            return None
+        try:
+            parsed = urlparse(url.strip())
+            hostname = (parsed.hostname or "").lower().rstrip(".")
+            port = parsed.port  # Accessing the port validates malformed/out-of-range values.
+            if parsed.scheme.lower() not in {"http", "https"} or not hostname:
+                return None
+            if port is not None and not 1 <= port <= 65535:
+                return None
+            if parsed.username or parsed.password:
+                return None
+            if hostname == "linkedin.com" or hostname.endswith(".linkedin.com"):
+                return "LinkedIn" if re.match(r"^/jobs/view(?:/|$)", parsed.path, re.IGNORECASE) else None
+            if hostname == "indeed.com" or hostname.endswith(".indeed.com"):
+                return "Indeed" if re.match(r"^/(?:viewjob|rc/clk|pagead/clk)(?:/|$)", parsed.path, re.IGNORECASE) else None
+        except (TypeError, ValueError):
+            return None
+        return None
+
+    @classmethod
+    def _extract_supported_application_options(
+        cls,
+        options: Any,
+        fallback_urls: Optional[List[Optional[str]]] = None,
+    ) -> List[Dict[str, str]]:
+        """Normalize valid LinkedIn/Indeed options; reject redirects and lookalikes."""
+        candidates: List[Tuple[Optional[str], Optional[str]]] = []
+        if isinstance(options, list):
+            for option in options:
+                if isinstance(option, dict):
+                    candidates.append((option.get("link") or option.get("url"), option.get("title")))
+        for url in fallback_urls or []:
+            candidates.append((url, None))
+
+        by_url: Dict[str, Dict[str, str]] = {}
+        for url, _label in candidates:
+            provider = cls._provider_for_application_url(url)
+            if not provider:
+                continue
+            normalized_url = url.strip()
+            by_url.setdefault(normalized_url, {"provider": provider, "url": normalized_url})
+
+        # Stable primary URL means repeated searches deduplicate even when the
+        # provider option order returned by Google changes.
+        return sorted(by_url.values(), key=lambda item: (item["provider"] != "LinkedIn", item["url"]))
+
+    @classmethod
+    def _merge_application_options(
+        cls,
+        existing: List[Dict[str, str]],
+        incoming: List[Dict[str, str]],
+    ) -> List[Dict[str, str]]:
+        return cls._extract_supported_application_options(existing + incoming)
+
+    @staticmethod
+    def _job_result_identity(job: Dict[str, Any]) -> Tuple[str, ...]:
+        job_id = str(job.get("job_id") or "").strip().lower()
+        if job_id:
+            return ("id", job_id)
+        details = (
+            "details",
+            " ".join(str(job.get("title") or "").lower().split()),
+            " ".join(str(job.get("company_name") or "").lower().split()),
+            " ".join(str(job.get("location") or "").lower().split()),
+        )
+        if any(details[1:]):
+            return details
+        return ("url", str(job.get("url") or "").strip().lower())
+
+    @classmethod
+    def _deduplicate_supported_job_results(cls, jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        deduplicated: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            options = cls._extract_supported_application_options(
+                job.get("application_options") or job.get("apply_options") or [],
+                fallback_urls=[job.get("url"), job.get("apply_link"), job.get("source_link"), job.get("share_link")],
+            )
+            if not options:
+                continue
+            normalized = {**job, "application_options": options, "url": options[0]["url"]}
+            identity = cls._job_result_identity(normalized)
+            if identity in deduplicated:
+                current = deduplicated[identity]
+                current["application_options"] = cls._merge_application_options(
+                    current["application_options"], options
+                )
+                current["url"] = current["application_options"][0]["url"]
+            else:
+                deduplicated[identity] = normalized
+        return list(deduplicated.values())
+
     def _extract_jobs_from_google_jobs(self, data: Dict) -> List[Dict]:
-        """Extract job list from SerpAPI Google Jobs response (jobs_results)."""
+        """Extract Google Jobs results with verified LinkedIn/Indeed apply links only."""
         jobs = []
 
         # SerpAPI Google Jobs returns jobs in 'jobs_results' array
@@ -452,13 +522,22 @@ class JobDiscoveryService:
             if isinstance(jobs_results, list):
                 for job in jobs_results:
                     if isinstance(job, dict):
-                        # Normalize the job data
+                        # apply_options are authoritative. SerpAPI's top-level
+                        # links are considered only when their parsed hostname
+                        # independently verifies as LinkedIn or Indeed.
+                        options = self._extract_supported_application_options(
+                            job.get("apply_options") or [],
+                            fallback_urls=[job.get("apply_link"), job.get("source_link"), job.get("share_link")],
+                        )
+                        if not options:
+                            continue
                         normalized = {
-                            "title": job.get("title", ""),
-                            "company_name": job.get("company_name", ""),
-                            "location": job.get("location", ""),
-                            "description": job.get("description", ""),
-                            "url": job.get("apply_link") or job.get("link") or job.get("share_link", ""),
+                            "title": job.get("title") or "",
+                            "company_name": job.get("company_name") or "",
+                            "location": job.get("location") or "",
+                            "description": job.get("description") or "",
+                            "url": options[0]["url"],
+                            "application_options": options,
                             "via": job.get("via", ""),
                             "extensions": job.get("extensions", []),
                             "job_id": job.get("job_id", ""),
@@ -471,7 +550,7 @@ class JobDiscoveryService:
         """Extract job list from SerpAPI Google Web Search response (organic_results).
 
         Normalizes organic search results into job-like structures.
-        Filters for LinkedIn job URLs and extracts available metadata.
+        Filters for direct LinkedIn/Indeed job URLs and extracts available metadata.
         """
         jobs = []
 
@@ -486,27 +565,11 @@ class JobDiscoveryService:
             if not isinstance(result, dict):
                 continue
 
-            # Extract URL - prefer LinkedIn job detail URLs
+            # Organic results are retained only when their actual hostname is
+            # a supported application provider; Google redirect URLs fail this.
             url = result.get("link", "")
-            if not url:
-                continue
-
-            # Validate URL format
-            if not self._is_valid_job_url(url):
-                continue
-
-            # Filter: prefer LinkedIn job URLs when searching for LinkedIn jobs
-            # but don't exclude other potential job sites
-            parsed_url = urlparse(url)
-            domain = parsed_url.netloc.lower()
-
-            # Skip obvious non-job pages
-            skip_domains = {
-                "youtube.com", "twitter.com", "x.com", "facebook.com",
-                "instagram.com", "pinterest.com", "reddit.com", "quora.com",
-                "github.com", "gitlab.com", "stackoverflow.com"
-            }
-            if any(skip in domain for skip in skip_domains):
+            application_options = self._extract_supported_application_options([], fallback_urls=[url])
+            if not application_options:
                 continue
 
             # Extract title
@@ -528,8 +591,9 @@ class JobDiscoveryService:
                 "company_name": company_name,
                 "location": location,
                 "description": description,
-                "url": url,
-                "via": domain,
+                "url": application_options[0]["url"],
+                "application_options": application_options,
+                "via": application_options[0]["provider"],
                 "extensions": [],
                 "job_id": "",
             }
