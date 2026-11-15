@@ -6,7 +6,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
-_LINKEDIN_HOSTS = {"linkedin.com", "www.linkedin.com", "uk.linkedin.com"}
+_LINKEDIN_HOSTS = {"linkedin.com", "www.linkedin.com", "uk.linkedin.com", "in.linkedin.com"}
 # These are the exact Indeed hosts represented by existing SerpAPI responses/tests.
 _INDEED_HOSTS = {"indeed.com", "www.indeed.com", "uk.indeed.com", "ca.indeed.com"}
 _REDIRECT_QUERY_KEYS = {
@@ -51,7 +51,7 @@ def normalize_application_url(value: Any) -> Optional[tuple[str, str]]:
     path = parsed.path
     if hostname in _LINKEDIN_HOSTS:
         provider = "LinkedIn"
-        if not re.fullmatch(r"/jobs/view/\d+/?", path, flags=re.IGNORECASE):
+        if not re.fullmatch(r"/jobs/view/(?:[^/]+-)?\d+/?", path, flags=re.IGNORECASE):
             return None
     elif hostname in _INDEED_HOSTS:
         provider = "Indeed"

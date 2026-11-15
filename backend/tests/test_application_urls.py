@@ -10,12 +10,20 @@ from app.services.job_discovery import JobDiscoveryService
     "https://linkedin.com/jobs/view/123",
     "https://www.linkedin.com/jobs/view/123/?position=1&pageNum=0",
     "https://uk.linkedin.com/jobs/view/12",
+    "https://in.linkedin.com/jobs/view/123",
+    "https://in.linkedin.com/jobs/view/deloitte-senior-consultant-risk-advisory-4101234567",
     "https://linkedin.com:443/jobs/view/123",
 ])
 def test_accepts_direct_linkedin_job_details(url):
     result = normalize_application_url(url)
     assert result is not None
     assert result[0] == "LinkedIn"
+
+
+def test_accepts_deloitte_slug_linked_in_discovery_options():
+    url = "https://in.linkedin.com/jobs/view/deloitte-senior-consultant-risk-advisory-4101234567"
+    options = JobDiscoveryService._extract_supported_application_options([{"title": "Deloitte", "link": url}])
+    assert options == [{"provider": "LinkedIn", "url": url}]
 
 
 @pytest.mark.parametrize("url", [
@@ -47,6 +55,7 @@ def test_accepts_direct_indeed_job_details(url):
     "https://bit.ly/abc123",
     "https://user:pass@linkedin.com/jobs/view/123",
     "https://linkedin.com/jobs/search/?keywords=engineer",
+    "https://in.linkedin.com/jobs/view/deloitte-senior-consultant-risk-advisory",
     "https://indeed.com/viewjob",
     "https://indeed.com/viewjob?jk=123&redirect=https://evil.example",
     "https://linkedin.com/jobs/view/123#apply",
