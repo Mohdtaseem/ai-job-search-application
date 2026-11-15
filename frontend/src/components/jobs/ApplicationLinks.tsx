@@ -19,20 +19,38 @@ function getApplicationLinks(rawData?: Record<string, unknown>): ApplicationLink
     if (!option || typeof option !== 'object') continue
     const url = (option as { url?: unknown }).url
     if (typeof url !== 'string') continue
+    if (/\s|\\|%(?![0-9a-fA-F]{2})/.test(url)) continue
     try {
+      const authority = url.match(/^https:\/\/([^/?#]*)/i)?.[1]
+      if (!authority || authority.endsWith(':')) continue
       const parsed = new URL(url)
-      if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) continue
-      const hostname = parsed.hostname.toLowerCase().replace(/\.$/, '')
-      const isLinkedIn = (hostname === 'linkedin.com' || hostname.endsWith('.linkedin.com'))
-        && /^\/jobs\/view(?:\/|$)/i.test(parsed.pathname)
-      const isIndeed = (hostname === 'indeed.com' || hostname.endsWith('.indeed.com'))
-        && /^\/(?:viewjob|rc\/clk|pagead\/clk)(?:\/|$)/i.test(parsed.pathname)
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password
+        || (parsed.port !== '' && parsed.port !== '443') || parsed.hash) continue
+      const hostname = parsed.hostname.toLowerCase()
+      const linkedinHosts = new Set(['linkedin.com', 'www.linkedin.com', 'uk.linkedin.com'])
+      const indeedHosts = new Set(['indeed.com', 'www.indeed.com', 'uk.indeed.com', 'ca.indeed.com'])
+      const queryKeys = [...parsed.searchParams.keys()].map(key => key.toLowerCase())
+      if (queryKeys.some(key => ['url', 'redirect', 'redirect_url', 'redirecturl', 'target', 'destination', 'dest', 'continue', 'next', 'return', 'return_to', 'returnurl'].includes(key))) continue
+      const isLinkedIn = linkedinHosts.has(hostname)
+        && /^\/jobs\/view\/\d+\/?$/i.test(parsed.pathname)
+      const isIndeed = indeedHosts.has(hostname)
+        && /^\/viewjob\/?$/i.test(parsed.pathname)
+        && Boolean(parsed.searchParams.get('jk')?.trim())
       const provider = isLinkedIn
         ? 'LinkedIn'
         : isIndeed
           ? 'Indeed'
           : null
-      if (provider) byUrl.set(url, { provider, url })
+      if (provider) {
+        for (const key of [...parsed.searchParams.keys()]) {
+          if (key.toLowerCase().startsWith('utm_') || ['gclid', 'fbclid'].includes(key.toLowerCase())) parsed.searchParams.delete(key)
+        }
+        parsed.searchParams.sort()
+        parsed.port = ''
+        parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/'
+        const normalizedUrl = parsed.toString()
+        byUrl.set(normalizedUrl, { provider, url: normalizedUrl })
+      }
     } catch {
       // Ignore malformed and non-provider links from older stored records.
     }

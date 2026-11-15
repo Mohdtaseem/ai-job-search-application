@@ -300,16 +300,41 @@ export function JobsPage() {
     try {
       const response = await jobSourcesApi.discoverForProfile()
       const result = await pollTaskStatus(response.data.job_id)
-      if (result.result?.status === 'error') {
-        throw new Error(result.result.message || 'Job discovery failed')
-      }
+      const discovery = result.result || {}
+      const status = discovery.status
+      const errorTypes: string[] = Array.isArray(discovery.errors)
+        ? discovery.errors.map((error: any) => typeof error === 'string' ? error : error?.type).filter(Boolean)
+        : []
       await fetchSavedJobs()
-      const found = result.result?.jobs_discovered ?? 0
-      const saved = result.result?.jobs_saved ?? 0
-      const ranked = result.result?.ranked_count ?? 0
-      toast.success(`Found ${found} new jobs; ${saved} matched your profile and ${ranked} ranked`)
-    } catch (error: any) {
-      toast.error(error?.response?.data?.detail || error?.message || 'Job discovery failed')
+      const found = discovery.jobs_discovered ?? 0
+      const saved = discovery.jobs_saved ?? 0
+      const ranked = discovery.ranked_count ?? 0
+
+      if (status === 'no_results') {
+        toast.error('No matching jobs found. Try a different job title or location.')
+      } else if (status === 'no_eligible_jobs') {
+        toast.error('Jobs were found, but none had valid LinkedIn or Indeed application links.')
+      } else if (status === 'error') {
+        toast.error(errorTypes.includes('timeout')
+          ? 'Job search timed out. Please try again.'
+          : 'Job search is temporarily unavailable. Please try again later.')
+      } else if (status === 'partial') {
+        if (found > 0) {
+          toast.success(`Found ${found} new jobs; ${saved} matched your profile and ${ranked} ranked. Some searches were unavailable, so results may be incomplete.`)
+        } else {
+          toast.error(errorTypes.includes('timeout')
+            ? 'Job search timed out. Please try again.'
+            : 'Job search is temporarily unavailable. Please try again later.')
+        }
+      } else if (found > 0) {
+        toast.success(`Found ${found} new jobs; ${saved} matched your profile and ${ranked} ranked`)
+      } else {
+        // Treat legacy or malformed zero-result task responses as no matches,
+        // never as a successful search.
+        toast.error('No matching jobs found. Try a different job title or location.')
+      }
+    } catch {
+      toast.error('Job search is temporarily unavailable. Please try again later.')
     } finally {
       setDiscovering(false)
     }

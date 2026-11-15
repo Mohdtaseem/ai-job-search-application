@@ -122,6 +122,10 @@ class Settings(BaseSettings):
     JOB_DISCOVERY_AI_CONFIDENCE_THRESHOLD: float = Field(
         default=0.6, description="Minimum AI confidence to auto-save (0-1)"
     )
+    JOB_DISCOVERY_MAX_SEARCHES_PER_OPERATION: int = Field(
+        default=3, ge=1, le=3,
+        description="Maximum SerpAPI requests per profile discovery operation, including retries",
+    )
 
     # File Upload
     UPLOAD_DIR: str = Field(default="./uploads", description="Base directory for file uploads")

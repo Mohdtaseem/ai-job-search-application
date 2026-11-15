@@ -33,4 +33,35 @@ describe('ApplicationLinks', () => {
     const { container } = render(<ApplicationLinks rawData={{ application_options: [] }} />)
     expect(container.firstChild).toBeNull()
   })
+
+  it('rejects insecure, redirected, nonstandard-port, and unsupported-host links', () => {
+    render(<ApplicationLinks rawData={{ application_options: [
+      { url: 'http://linkedin.com/jobs/view/1' },
+      { url: 'https://linkedin.com:444/jobs/view/2' },
+      { url: 'https://indeed.com/rc/clk?jk=3' },
+      { url: 'https://indeed.com/pagead/clk?jk=4' },
+      { url: 'https://staging.linkedin.com/jobs/view/5' },
+      { url: 'https://au.indeed.com/viewjob?jk=6' },
+      { url: 'https://indeed.com.evil.example/viewjob?jk=7' },
+      { url: 'https://user:pass@indeed.com/viewjob?jk=8' },
+      { url: 'https://www.google.com/url?q=https://linkedin.com/jobs/view/9' },
+      { url: 'https://linkedin.com:/jobs/view/10' },
+      { url: 'https://indeed.com/viewjob?jk=%ZZ' },
+    ] }} />)
+
+    expect(screen.queryAllByRole('link')).toHaveLength(0)
+  })
+
+  it('accepts HTTPS port 443, preserves job identifiers, and normalizes duplicates', () => {
+    render(<ApplicationLinks rawData={{ application_options: [
+      { url: 'https://www.linkedin.com:443/jobs/view/123/?utm_source=serp&position=1' },
+      { url: 'https://www.linkedin.com/jobs/view/123?position=1' },
+      { url: 'https://uk.indeed.com/viewjob?from=serp&jk=job-456' },
+    ] }} />)
+
+    const links = screen.getAllByRole('link')
+    expect(links).toHaveLength(2)
+    expect(links[0]).toHaveAttribute('href', 'https://www.linkedin.com/jobs/view/123?position=1')
+    expect(links[1]).toHaveAttribute('href', 'https://uk.indeed.com/viewjob?from=serp&jk=job-456')
+  })
 })

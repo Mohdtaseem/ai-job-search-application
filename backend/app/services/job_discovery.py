@@ -11,6 +11,7 @@ from sqlalchemy import select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.application_urls import normalize_application_url, sanitize_application_raw_data
 from app.models.job import Job, SavedJob, JobSource, JobSourceType
 from app.models.profile import CandidateProfile
 from app.services.ai_integration import AIIntegrationService
@@ -47,6 +48,87 @@ class JobDiscoveryService:
         self.db = db
         self.user_id = user_id
         self.ai_integration = AIIntegrationService(db, user_id)
+        self._searches_used = 0
+        self._last_search_outcome: Dict[str, Any] = {}
+
+    @staticmethod
+    def _clean_profile_job_title(value: Any) -> str:
+        """Reduce a profile headline/title to a concise role phrase."""
+        if not isinstance(value, str):
+            return ""
+        title = re.sub(r"\s+", " ", value).strip(" \t\r\n|,;:-")
+        title = re.split(r"\s+(?:at|@)\s+", title, maxsplit=1, flags=re.IGNORECASE)[0]
+        title = re.split(r"\s*(?:\||·|—|–)\s*", title, maxsplit=1)[0]
+        title = re.sub(
+            r"\b(open to work|actively seeking|looking for opportunities)\b.*$",
+            "", title, flags=re.IGNORECASE,
+        )
+        title = re.sub(r"\s+", " ", title).strip(" \t\r\n|,;:-")
+        tokens = []
+        seen = set()
+        for token in title.split():
+            normalized = token.casefold().strip(".,;:")
+            if normalized and normalized not in seen:
+                tokens.append(token.strip(".,;:"))
+                seen.add(normalized)
+        title = " ".join(tokens)
+        if not title or len(title.split()) > 8:
+            return ""
+        if title.casefold() in {"open to work", "looking for work", "available for opportunities"}:
+            return ""
+        return title
+
+    @classmethod
+    def _build_profile_search_queries(cls, profile: CandidateProfile, max_queries: int = 3) -> List[str]:
+        """Create up to three distinct, focused queries supported by the profile."""
+        experience = profile.experience or []
+        headline_role = cls._clean_profile_job_title(profile.linkedin_headline)
+        experience_titles = [
+            cls._clean_profile_job_title(item.get("title"))
+            for item in experience if isinstance(item, dict)
+        ]
+        experience_titles = [title for title in experience_titles if title]
+        role = headline_role or (experience_titles[0] if experience_titles else "")
+
+        skills = []
+        seen_skills = set()
+        for raw_skill in (profile.technical_skills or []):
+            skill = re.sub(r"\s+", " ", str(raw_skill)).strip()
+            normalized = skill.casefold()
+            if skill and normalized not in seen_skills:
+                skills.append(skill)
+                seen_skills.add(normalized)
+
+        candidates = []
+        if role:
+            candidates.append(role)
+            if skills:
+                secondary_tokens = []
+                seen_tokens = set()
+                for token in [*role.split(), *" ".join(skills[:2]).split()]:
+                    normalized = token.casefold().strip(".,;:")
+                    if normalized and normalized not in seen_tokens:
+                        secondary_tokens.append(token.strip(".,;:"))
+                        seen_tokens.add(normalized)
+                candidates.append(" ".join(secondary_tokens))
+            alternate = next((title for title in experience_titles if title.casefold() != role.casefold()), "")
+            if alternate:
+                candidates.append(alternate)
+        elif skills:
+            # Profiles without a title can still search the most prominent skill.
+            candidates.append(skills[0])
+
+        queries = []
+        seen_queries = set()
+        for candidate in candidates:
+            query = re.sub(r"\s+", " ", candidate).strip()
+            key = query.casefold()
+            if query and key not in seen_queries:
+                queries.append(query)
+                seen_queries.add(key)
+            if len(queries) >= max(1, min(3, max_queries)):
+                break
+        return queries
 
     async def get_active_sources(self) -> List[JobSource]:
         """Get all active job sources for the user."""
@@ -72,13 +154,11 @@ class JobDiscoveryService:
         if not settings.SERPAPI_KEY:
             raise RuntimeError("Job discovery is not configured. The app operator must set SERPAPI_KEY once on the server.")
 
-        role = (profile.linkedin_headline or "").strip()
-        if not role and profile.experience:
-            role = str(profile.experience[0].get("title", "")).strip()
-        skills = [str(skill).strip() for skill in (profile.technical_skills or []) if str(skill).strip()]
-        query_parts = [role] + skills[:3]
-        query = " ".join(part for part in query_parts if part).strip()
-        if not query:
+        configured_limit = getattr(settings, "JOB_DISCOVERY_MAX_SEARCHES_PER_OPERATION", 3)
+        max_searches = configured_limit if isinstance(configured_limit, int) else 3
+        max_searches = max(1, min(3, max_searches))
+        queries = self._build_profile_search_queries(profile, max_searches)
+        if not queries:
             raise ValueError("Add a job title or skills to your profile before searching.")
 
         # A single structured Google Jobs search avoids Google organic result
@@ -86,7 +166,8 @@ class JobDiscoveryService:
         source_specs = [{
             "name": "Google Jobs (profile)",
             "engine": "google_jobs",
-            "query": f"{query} jobs",
+            "query": queries[0],
+            "queries": queries,
         }]
         legacy_source_names = (
             "LinkedIn Jobs (profile)",
@@ -123,6 +204,7 @@ class JobDiscoveryService:
         source.is_active = True
         source.params = {
             "engine": source_specs[0]["engine"],
+            "queries": source_specs[0]["queries"],
             **({"location": profile.location} if profile.location else {}),
         }
         source.search_query = source_specs[0]["query"]
@@ -251,126 +333,194 @@ class JobDiscoveryService:
         return jobs
 
     async def _discover_from_search(self, source: JobSource) -> List[Job]:
-        """Discover jobs from search query using SerpAPI."""
-        jobs = []
+        """Run a bounded query plan and merge eligible LinkedIn/Indeed jobs."""
+        import httpx
 
-        # Check if SerpAPI key is configured
+        self._last_search_outcome = {
+            "status": "error", "raw_results_count": 0, "eligible_results_count": 0,
+            "searches_performed": 0, "errors": [],
+        }
         serpapi_key = settings.SERPAPI_KEY
         if not serpapi_key:
-            logger.error(f"SerpAPI key not configured for search source {source.name}")
-            return jobs
+            self._last_search_outcome["errors"].append({"type": "configuration"})
+            return []
 
+        params = source.params or {}
+        engine = params.get("engine", "google_jobs")
+        configured_limit = getattr(settings, "JOB_DISCOVERY_MAX_SEARCHES_PER_OPERATION", 3)
+        max_searches = configured_limit if isinstance(configured_limit, int) else 3
+        max_searches = max(1, min(3, max_searches))
+        raw_queries = params.get("queries")
+        if not isinstance(raw_queries, list) or not raw_queries:
+            raw_queries = [source.search_query] if source.search_query else []
+        queries, seen = [], set()
+        for raw_query in raw_queries:
+            if not isinstance(raw_query, str):
+                continue
+            query = re.sub(r"\s+", " ", raw_query).strip()
+            if query and query.casefold() not in seen:
+                queries.append(query)
+                seen.add(query.casefold())
+            if len(queries) >= max_searches:
+                break
+        if not queries:
+            self._last_search_outcome["errors"].append({"type": "configuration"})
+            return []
+
+        results: List[Dict[str, Any]] = []
+        raw_results_count = 0
+        successful_searches = 0
+        errors: List[Dict[str, Any]] = []
         try:
-            import httpx
-
-            # Build search query
-            query = source.search_query
-            if not query:
-                # Fallback to user profile keywords
-                profile = await self.ai_integration.get_user_profile()
-                if profile and profile.technical_skills:
-                    query = " ".join(profile.technical_skills[:5]) + " jobs"
-                else:
-                    logger.warning(f"No search query configured for source {source.name}")
-                    return jobs
-
-            # Get engine from source params, default to google_jobs for backward compatibility
-            engine = source.params.get("engine", "google_jobs") if source.params else "google_jobs"
-
-            # Build SerpAPI parameters based on engine
-            params = self._build_serpapi_params(
-                query=query,
-                engine=engine,
-                api_key=serpapi_key,
-                max_results=source.max_results or 20,
-                source_params=source.params
-            )
-
-            # Make request to SerpAPI
             async with httpx.AsyncClient(timeout=30.0) as client:
-                logger.info(f"[DEBUG] Making SerpAPI request with params: engine={engine}, query={query[:100]}")
-                response = await client.get("https://serpapi.com/search", params=params)
-
-                # Handle HTTP errors with structured details
-                if response.status_code != 200:
-                    error_detail = self._parse_serpapi_error(response)
-                    logger.error(f"[DEBUG] SerpAPI error response: status={response.status_code}, data={error_detail}")
-                    raise SerpAPIError(
-                        f"SerpAPI error: {error_detail}",
-                        status_code=response.status_code,
-                        error_type=self._classify_serpapi_error(response.status_code)
-                    )
-
-                response.raise_for_status()
-                data = response.json()
-                logger.info(f"[DEBUG] SerpAPI response keys: {list(data.keys())}")
-                if 'jobs_results' in data:
-                    logger.info(f"[DEBUG] Found {len(data['jobs_results'])} jobs_results")
-                if 'organic_results' in data:
-                    logger.info(f"[DEBUG] Found {len(data['organic_results'])} organic_results")
-                if 'error' in data:
-                    logger.error(f"[DEBUG] SerpAPI error in response: {data['error']}")
-
-            # Parse SerpAPI response based on engine. Every SerpAPI result must
-            # include a direct LinkedIn or Indeed application URL.
-            job_list = self._extract_jobs_from_serpapi_response(data, engine)
-            job_list = self._deduplicate_supported_job_results(job_list)
-            logger.info(f"[DEBUG] Extracted {len(job_list)} jobs from SerpAPI response")
-
-            for job_data in job_list[:source.max_results or 20]:
-                application_options = job_data["application_options"]
-                job_url = job_data["url"]
-                existing = None
-                for option in application_options:
-                    existing = await self._get_job_by_url(option["url"])
-                    if existing:
+                for query_index, query in enumerate(queries, start=1):
+                    if self._searches_used >= max_searches:
                         break
+                    attempts = 0
+                    while attempts < 2 and self._searches_used < max_searches:
+                        attempts += 1
+                        self._searches_used += 1
+                        request_params = self._build_serpapi_params(
+                            query=query, engine=engine, api_key=serpapi_key,
+                            max_results=source.max_results or 20, source_params=params,
+                        )
+                        try:
+                            response = await client.get(
+                                source.url or "https://serpapi.com/search", params=request_params,
+                            )
+                            if response.status_code != 200:
+                                raise SerpAPIError(
+                                    "SerpAPI request failed",
+                                    status_code=response.status_code,
+                                    error_type=self._classify_serpapi_error(response.status_code),
+                                )
+                            data = response.json()
+                            if not isinstance(data, dict):
+                                raise SerpAPIError("Invalid SerpAPI response", error_type="provider_error")
+
+                            provider_error = data.get("error")
+                            metadata_status = str((data.get("search_metadata") or {}).get("status", "")).casefold()
+                            if provider_error or metadata_status == "error":
+                                error_text = str(provider_error or "SerpAPI reported a failed search")
+                                error_lower = error_text.casefold()
+                                raw = data.get("jobs_results")
+                                if not raw and ("hasn't returned any results" in error_lower or "no results" in error_lower):
+                                    successful_searches += 1
+                                    break
+                                if "api key" in error_lower or "authentication" in error_lower:
+                                    error_type = "authentication"
+                                elif "rate limit" in error_lower or "credit" in error_lower or "searches per month" in error_lower:
+                                    error_type = "rate_limit"
+                                elif any(
+                                    word in error_lower
+                                    for word in ("invalid parameter", "invalid query", "unsupported parameter")
+                                ):
+                                    error_type = "invalid_parameters"
+                                elif "try again" in error_lower or "temporarily" in error_lower:
+                                    error_type = "server_error"
+                                else:
+                                    error_type = "provider_error"
+                                raise SerpAPIError("SerpAPI reported a provider error", error_type=error_type)
+
+                            raw = data.get("jobs_results") if engine == "google_jobs" else data.get("organic_results")
+                            raw_count = len(raw) if isinstance(raw, list) else 0
+                            raw_results_count += raw_count
+                            parsed = self._extract_jobs_from_serpapi_response(data, engine)
+                            results.extend(parsed)
+                            successful_searches += 1
+                            logger.info(
+                                "Job search query %s completed: raw_results=%s eligible_results=%s",
+                                query_index, raw_count, len(parsed),
+                            )
+                            break
+                        except httpx.TimeoutException:
+                            exc = SerpAPIError("SerpAPI request timed out", error_type="timeout")
+                        except httpx.TransportError:
+                            exc = SerpAPIError("SerpAPI connection failed", error_type="network_error")
+                        except SerpAPIError as caught:
+                            exc = caught
+                        except Exception:
+                            exc = SerpAPIError("Invalid SerpAPI response", error_type="provider_error")
+
+                        retryable = exc.error_type in {"timeout", "network_error", "server_error", "rate_limit"}
+                        if retryable and attempts < 2 and self._searches_used < max_searches:
+                            await asyncio.sleep(0.1)
+                            continue
+                        errors.append({"type": exc.error_type or "provider_error", "query_index": query_index})
+                        logger.warning("Job search query %s failed: type=%s", query_index, exc.error_type or "provider_error")
+                        break
+                    enough = len(self._deduplicate_supported_job_results(results)) >= min(source.max_results or 10, 10)
+                    if enough:
+                        break
+        except Exception:
+            errors.append({"type": "provider_error"})
+            logger.exception("Unable to initialize SerpAPI job search client")
+
+        merged_results = self._deduplicate_supported_job_results(results)
+        max_results = source.max_results or 20
+        self._last_search_outcome = {
+            "status": "completed",
+            "raw_results_count": raw_results_count,
+            "eligible_results_count": len(merged_results),
+            "successful_searches": successful_searches,
+            "searches_performed": self._searches_used,
+            "errors": errors,
+        }
+
+        if errors and successful_searches:
+            self._last_search_outcome["status"] = "partial"
+        elif errors:
+            self._last_search_outcome["status"] = "error"
+        elif not merged_results and raw_results_count > 0:
+            self._last_search_outcome["status"] = "no_eligible_jobs"
+        elif not merged_results:
+            self._last_search_outcome["status"] = "no_results"
+
+        jobs: List[Job] = []
+        for job_data in merged_results[:max_results]:
+            application_options = job_data["application_options"]
+            existing = None
+            for option in application_options:
+                existing = await self._get_job_by_url(option["url"])
                 if existing:
-                    existing_raw_data = dict(existing.raw_data or {})
-                    old_options = self._extract_supported_application_options(
-                        existing_raw_data.get("application_options") or existing_raw_data.get("apply_options") or [],
-                        fallback_urls=[existing.url],
-                    )
-                    merged_options = self._merge_application_options(old_options, application_options)
-                    if existing_raw_data.get("application_options") != merged_options or "apply_options" in existing_raw_data:
-                        existing_raw_data["application_options"] = merged_options
-                        existing_raw_data.pop("apply_options", None)
-                        existing.raw_data = existing_raw_data
-                    jobs.append(existing)
-                    continue
-
-                job = Job(
-                    url=job_url,
-                    title=job_data.get("title", "Unknown"),
-                    company=job_data.get("company_name", "Unknown"),
-                    location=job_data.get("location", ""),
-                    description=job_data.get("description", ""),
-                    portal=application_options[0]["provider"].lower(),
-                    scraped_at=datetime.now(),
-                    raw_data={**job_data, "source_type": source.source_type},
+                    break
+            if existing:
+                old_options = self._extract_supported_application_options(
+                    (existing.raw_data or {}).get("application_options") or
+                    (existing.raw_data or {}).get("apply_options") or [],
+                    fallback_urls=[existing.url],
                 )
-                self.db.add(job)
-                jobs.append(job)
-                logger.info(f"[DEBUG] Added job to save: {job.title} at {job.company}")
+                merged_options = self._merge_application_options(old_options, application_options)
+                for attr, incoming in (("title", job_data.get("title")), ("company", job_data.get("company_name")),
+                                       ("location", job_data.get("location")), ("description", job_data.get("description"))):
+                    current = getattr(existing, attr, None)
+                    if incoming and (not current or (attr == "description" and len(incoming) > len(current))):
+                        setattr(existing, attr, incoming)
+                existing_raw = sanitize_application_raw_data(existing.raw_data)
+                incoming_raw = sanitize_application_raw_data(job_data.get("raw_data"))
+                existing_raw = {**incoming_raw, **existing_raw}
+                existing_raw["application_options"] = merged_options
+                existing_raw.pop("apply_options", None)
+                existing.raw_data = existing_raw
+                jobs.append(existing)
+                continue
 
+            job = Job(
+                url=job_data["url"], title=job_data.get("title") or "Unknown",
+                company=job_data.get("company_name") or "Unknown", location=job_data.get("location") or "",
+                description=job_data.get("description") or "", portal=application_options[0]["provider"].lower(),
+                scraped_at=datetime.now(),
+                raw_data={**sanitize_application_raw_data(job_data.get("raw_data") or job_data),
+                          "application_options": application_options, "source_type": source.source_type},
+            )
+            self.db.add(job)
+            jobs.append(job)
+
+        if jobs:
             await self.db.commit()
-            logger.info(f"[DEBUG] Committed {len(jobs)} jobs to database")
             for job in jobs:
                 await self.db.refresh(job)
-                # Create ATS provider mapping after job is committed
                 await self._create_provider_mapping(job)
-
-        except SerpAPIError as e:
-            logger.error(f"SerpAPI error for source {source.name}: {e}")
-            # Re-raise with context for upstream handling
-            raise
-        except httpx.TimeoutException:
-            logger.error(f"SerpAPI timeout for source {source.name}")
-            raise SerpAPIError("SerpAPI request timed out", error_type="timeout")
-        except Exception as e:
-            logger.error(f"Failed to discover from search {source.name}: {e}")
-            raise SerpAPIError(f"Unexpected error: {str(e)}", error_type="unknown")
-
         return jobs
 
     def _build_serpapi_params(
@@ -386,8 +536,9 @@ class JobDiscoveryService:
             "engine": engine,
             "q": query,
             "api_key": api_key,
-            "num": min(max_results, 100),  # SerpAPI max is 100
         }
+        if engine != "google_jobs":
+            base_params["num"] = min(max_results, 100)
 
         # Add optional location parameter if provided
         if source_params and source_params.get("location"):
@@ -417,26 +568,9 @@ class JobDiscoveryService:
 
     @staticmethod
     def _provider_for_application_url(url: Optional[str]) -> Optional[str]:
-        """Return the allowed provider only for a direct HTTP(S) provider URL."""
-        if not isinstance(url, str) or not url.strip():
-            return None
-        try:
-            parsed = urlparse(url.strip())
-            hostname = (parsed.hostname or "").lower().rstrip(".")
-            port = parsed.port  # Accessing the port validates malformed/out-of-range values.
-            if parsed.scheme.lower() not in {"http", "https"} or not hostname:
-                return None
-            if port is not None and not 1 <= port <= 65535:
-                return None
-            if parsed.username or parsed.password:
-                return None
-            if hostname == "linkedin.com" or hostname.endswith(".linkedin.com"):
-                return "LinkedIn" if re.match(r"^/jobs/view(?:/|$)", parsed.path, re.IGNORECASE) else None
-            if hostname == "indeed.com" or hostname.endswith(".indeed.com"):
-                return "Indeed" if re.match(r"^/(?:viewjob|rc/clk|pagead/clk)(?:/|$)", parsed.path, re.IGNORECASE) else None
-        except (TypeError, ValueError):
-            return None
-        return None
+        """Return the provider only for a verified direct HTTPS job URL."""
+        normalized = normalize_application_url(url)
+        return normalized[0] if normalized else None
 
     @classmethod
     def _extract_supported_application_options(
@@ -455,10 +589,10 @@ class JobDiscoveryService:
 
         by_url: Dict[str, Dict[str, str]] = {}
         for url, _label in candidates:
-            provider = cls._provider_for_application_url(url)
-            if not provider:
+            normalized = normalize_application_url(url)
+            if not normalized:
                 continue
-            normalized_url = url.strip()
+            provider, normalized_url = normalized
             by_url.setdefault(normalized_url, {"provider": provider, "url": normalized_url})
 
         # Stable primary URL means repeated searches deduplicate even when the
@@ -478,14 +612,23 @@ class JobDiscoveryService:
         job_id = str(job.get("job_id") or "").strip().lower()
         if job_id:
             return ("id", job_id)
-        details = (
-            "details",
-            " ".join(str(job.get("title") or "").lower().split()),
-            " ".join(str(job.get("company_name") or "").lower().split()),
-            " ".join(str(job.get("location") or "").lower().split()),
-        )
-        if any(details[1:]):
-            return details
+        title = " ".join(str(job.get("title") or "").lower().split())
+        company = " ".join(str(job.get("company_name") or "").lower().split())
+        location = " ".join(str(job.get("location") or "").lower().split())
+        if title and company:
+            return ("details", title, company, location)
+        canonical_urls = []
+        for option in job.get("application_options") or []:
+            normalized = normalize_application_url(option.get("url")) if isinstance(option, dict) else None
+            if normalized:
+                canonical = normalized[1]
+                canonical = canonical.replace("://www.linkedin.com/", "://linkedin.com/")
+                canonical = canonical.replace("://www.indeed.com/", "://indeed.com/")
+                canonical_urls.append(canonical)
+        if canonical_urls:
+            return ("url", *sorted(set(canonical_urls)))
+        if title or company or location:
+            return ("details", title, company, location)
         return ("url", str(job.get("url") or "").strip().lower())
 
     @classmethod
@@ -508,6 +651,29 @@ class JobDiscoveryService:
                     current["application_options"], options
                 )
                 current["url"] = current["application_options"][0]["url"]
+                for field in ("title", "company_name", "location", "via"):
+                    if not current.get(field) and normalized.get(field):
+                        current[field] = normalized[field]
+                old_description = str(current.get("description") or "")
+                new_description = str(normalized.get("description") or "")
+                if len(new_description) > len(old_description):
+                    current["description"] = normalized["description"]
+                current["extensions"] = list(dict.fromkeys(
+                    list(current.get("extensions") or []) + list(normalized.get("extensions") or [])
+                ))
+                current_raw = dict(current.get("raw_data") or {})
+                incoming_raw = dict(normalized.get("raw_data") or {})
+                current_raw = {**incoming_raw, **current_raw}
+                current_raw.update({
+                    "title": current.get("title", ""),
+                    "company_name": current.get("company_name", ""),
+                    "location": current.get("location", ""),
+                    "description": current.get("description", ""),
+                    "extensions": current.get("extensions", []),
+                })
+                current_raw["application_options"] = current["application_options"]
+                current_raw.pop("apply_options", None)
+                current["raw_data"] = current_raw
             else:
                 deduplicated[identity] = normalized
         return list(deduplicated.values())
@@ -541,6 +707,7 @@ class JobDiscoveryService:
                             "via": job.get("via", ""),
                             "extensions": job.get("extensions", []),
                             "job_id": job.get("job_id", ""),
+                            "raw_data": dict(job),
                         }
                         jobs.append(normalized)
 
@@ -596,6 +763,7 @@ class JobDiscoveryService:
                 "via": application_options[0]["provider"],
                 "extensions": [],
                 "job_id": "",
+                "raw_data": dict(result),
             }
             jobs.append(normalized)
 
@@ -728,14 +896,14 @@ class JobDiscoveryService:
 
     def _classify_serpapi_error(self, status_code: int) -> str:
         """Classify SerpAPI error type for proper handling."""
-        if status_code == 401:
+        if status_code in (401, 403):
             return "authentication"
         elif status_code == 429:
             return "rate_limit"
         elif status_code >= 500:
             return "server_error"
         elif status_code == 400:
-            return "bad_request"
+            return "invalid_parameters"
         elif status_code == 404:
             return "not_found"
         else:
@@ -915,6 +1083,7 @@ class JobDiscoveryService:
 
     async def run_discovery(self) -> Dict[str, Any]:
         """Run job discovery for all active sources."""
+        self._searches_used = 0
         sources = await self.get_active_sources()
         if not sources:
             return {"status": "no_sources", "message": "No active job sources configured"}
@@ -924,6 +1093,9 @@ class JobDiscoveryService:
         saved_job_ids: List[str] = []
         errors = []
         warning = None
+        raw_results_count = 0
+        eligible_results_count = 0
+        successful_searches = 0
 
         # Get user profile for auto-saving
         profile = await self.ai_integration.get_user_profile()
@@ -942,6 +1114,12 @@ class JobDiscoveryService:
 
                 discovered = await self.discover_jobs_from_source(source)
                 total_discovered += len(discovered)
+                if source.source_type == "search":
+                    outcome = self._last_search_outcome or {}
+                    raw_results_count += outcome.get("raw_results_count", 0)
+                    eligible_results_count += outcome.get("eligible_results_count", len(discovered))
+                    successful_searches += outcome.get("successful_searches", 0)
+                    errors.extend(outcome.get("errors", []))
 
                 # Auto-save relevant jobs if profile exists
                 if profile and discovered:
@@ -964,24 +1142,31 @@ class JobDiscoveryService:
                             )
 
             except SerpAPIError as e:
-                error_msg = f"Source {source.name}: {e}"
-                logger.error(error_msg)
-                errors.append(error_msg)
-                # Add structured warning for SerpAPI errors
-                if e.error_type == "authentication":
-                    warning = "SerpAPI authentication failed. Check SERPAPI_KEY configuration."
-                elif e.error_type == "rate_limit":
-                    warning = "SerpAPI rate limit exceeded. Try again later."
+                logger.warning("Job discovery source failed: type=%s", e.error_type or "provider_error")
+                errors.append({"type": e.error_type or "provider_error"})
             except Exception as e:
-                error_msg = f"Source {source.name}: {str(e)}"
-                logger.error(error_msg)
-                errors.append(error_msg)
+                logger.warning("Job discovery source failed: type=%s", type(e).__name__)
+                errors.append({"type": "provider_error"})
+
+        if errors and successful_searches:
+            outcome_status = "partial"
+        elif errors:
+            outcome_status = "error"
+        elif total_discovered == 0 and raw_results_count > 0:
+            outcome_status = "no_eligible_jobs"
+        elif total_discovered == 0:
+            outcome_status = "no_results"
+        else:
+            outcome_status = "completed"
 
         return {
-            "status": "completed",
+            "status": outcome_status,
             "sources_checked": len(sources),
             "jobs_discovered": total_discovered,
             "jobs_saved": total_saved,
+            "raw_results_count": raw_results_count,
+            "eligible_results_count": eligible_results_count or total_discovered,
+            "searches_performed": self._searches_used,
             "saved_job_ids": saved_job_ids,
             "errors": errors,
             "warning": warning,
@@ -1048,7 +1233,7 @@ async def discover_jobs_task(ctx: dict, user_id: str) -> dict:
             except Exception as e:
                 logger.warning(f"Failed to enqueue ranking task after discovery: {e}")
 
-        return {"status": "success", **result}
+        return result
     except Exception as e:
         logger.error(f"Job discovery failed: {e}")
         return {"status": "error", "message": str(e)}

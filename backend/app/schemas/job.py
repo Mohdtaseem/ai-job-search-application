@@ -1,9 +1,15 @@
 """Job schemas."""
 from typing import List, Optional
-from pydantic import BaseModel, HttpUrl, Field, ConfigDict
+from pydantic import BaseModel, HttpUrl, Field, ConfigDict, field_validator
 from uuid import UUID
 from datetime import datetime
 from app.models.job import ApplicationStatus, JobSourceType
+from app.core.application_urls import sanitize_application_raw_data
+
+
+def _sanitize_job_raw_data(value: Optional[dict]) -> dict:
+    """Expose/store only verified direct LinkedIn and Indeed job links."""
+    return sanitize_application_raw_data(value)
 
 
 class JobBase(BaseModel):
@@ -14,6 +20,11 @@ class JobBase(BaseModel):
     portal: Optional[str] = Field(default=None, max_length=50)
     description: Optional[str] = None
     raw_data: dict = {}
+
+    @field_validator("raw_data", mode="before")
+    @classmethod
+    def validate_application_links(cls, value):
+        return _sanitize_job_raw_data(value)
 
 
 class JobCreate(JobBase):
@@ -27,6 +38,11 @@ class JobUpdate(BaseModel):
     portal: Optional[str] = Field(default=None, max_length=50)
     description: Optional[str] = None
     raw_data: Optional[dict] = None
+
+    @field_validator("raw_data", mode="before")
+    @classmethod
+    def validate_application_links(cls, value):
+        return _sanitize_job_raw_data(value) if value is not None else value
 
 
 class JobResponse(JobBase):

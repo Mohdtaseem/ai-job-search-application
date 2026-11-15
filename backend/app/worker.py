@@ -597,7 +597,7 @@ async def discover_jobs_task(ctx: dict, user_id: str) -> dict:
             except Exception as e:
                 logger.warning("Failed to rank/queue newly discovered jobs for %s: %s", user_id, e)
 
-        return {"status": "success", **result}
+        return result
     except Exception as e:
         logger.error(f"Job discovery failed: {e}")
         return {"status": "error", "message": str(e)}

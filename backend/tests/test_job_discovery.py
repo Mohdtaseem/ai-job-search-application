@@ -233,8 +233,11 @@ class TestSerpAPIResponseParsing:
 
         assert source is unified
         assert created is False
-        assert source.params == {"engine": "google_jobs", "location": "Delhi"}
-        assert source.search_query == "Software Engineer Python React AWS jobs"
+        assert source.params == {
+            "engine": "google_jobs", "location": "Delhi",
+            "queries": ["Software Engineer", "Software Engineer Python React"],
+        }
+        assert source.search_query == "Software Engineer"
         assert source.is_active is True
         assert duplicate_unified.is_active is False
         assert all(not old_source.is_active for old_source in legacy)
@@ -258,8 +261,11 @@ class TestSerpAPIResponseParsing:
 
         assert created is True
         assert source.name == "Google Jobs (profile)"
-        assert source.params == {"engine": "google_jobs"}
-        assert source.search_query == "Backend Engineer Python PostgreSQL jobs"
+        assert source.params == {
+            "engine": "google_jobs",
+            "queries": ["Backend Engineer", "Backend Engineer Python PostgreSQL"],
+        }
+        assert source.search_query == "Backend Engineer"
         self.mock_db.add.assert_called_once_with(source)
 
     def test_extract_jobs_from_google_organic_linkedin(self):
@@ -422,7 +428,7 @@ class TestSerpAPIResponseParsing:
         assert params["engine"] == "google_jobs"
         assert params["q"] == "python developer"
         assert params["api_key"] == "test_key"
-        assert params["num"] == 20
+        assert "num" not in params
         assert params["location"] == "San Francisco"
 
     def test_build_serpapi_params_google(self):
@@ -483,9 +489,19 @@ class TestSerpAPIResponseParsing:
         assert self.service._classify_serpapi_error(429) == "rate_limit"
         assert self.service._classify_serpapi_error(500) == "server_error"
         assert self.service._classify_serpapi_error(503) == "server_error"
-        assert self.service._classify_serpapi_error(400) == "bad_request"
+        assert self.service._classify_serpapi_error(400) == "invalid_parameters"
         assert self.service._classify_serpapi_error(404) == "not_found"
-        assert self.service._classify_serpapi_error(403) == "unknown"
+        assert self.service._classify_serpapi_error(403) == "authentication"
+
+    def test_google_jobs_request_omits_undocumented_result_count_parameter(self):
+        params = self.service._build_serpapi_params(
+            query="Software Engineer", engine="google_jobs", api_key="test_key",
+            max_results=20, source_params={"location": "Delhi"},
+        )
+        assert params == {
+            "engine": "google_jobs", "q": "Software Engineer", "api_key": "test_key",
+            "location": "Delhi",
+        }
 
 
 class TestCompanyExtractionFromOrganic:
@@ -779,12 +795,9 @@ class TestJobDiscoveryIntegration:
             mock_response.text = '{"error": "Invalid API key"}'
             mock_client.get.return_value = mock_response
 
-            # Should raise SerpAPIError
-            with pytest.raises(SerpAPIError) as exc_info:
-                await self.service._discover_from_search(source)
-
-            assert exc_info.value.error_type == "authentication"
-            assert exc_info.value.status_code == 401
+            assert await self.service._discover_from_search(source) == []
+            assert self.service._last_search_outcome["status"] == "error"
+            assert self.service._last_search_outcome["errors"] == [{"type": "authentication", "query_index": 1}]
 
     @pytest.mark.asyncio
     async def test_discover_from_search_serpapi_rate_limit(self):
@@ -813,10 +826,10 @@ class TestJobDiscoveryIntegration:
             mock_response.text = '{"error": "Rate limit exceeded"}'
             mock_client.get.return_value = mock_response
 
-            with pytest.raises(SerpAPIError) as exc_info:
-                await self.service._discover_from_search(source)
-
-            assert exc_info.value.error_type == "rate_limit"
+            mock_client.get.side_effect = [mock_response, mock_response]
+            assert await self.service._discover_from_search(source) == []
+            assert self.service._last_search_outcome["errors"] == [{"type": "rate_limit", "query_index": 1}]
+            assert mock_client.get.await_count == 2
 
     @pytest.mark.asyncio
     async def test_discover_from_search_timeout(self):
@@ -841,10 +854,10 @@ class TestJobDiscoveryIntegration:
             mock_client_class.return_value.__aenter__.return_value = mock_client
             mock_client.get.side_effect = httpx.TimeoutException("Timeout")
 
-            with pytest.raises(SerpAPIError) as exc_info:
-                await self.service._discover_from_search(source)
-
-            assert exc_info.value.error_type == "timeout"
+            assert await self.service._discover_from_search(source) == []
+            assert self.service._last_search_outcome["status"] == "error"
+            assert self.service._last_search_outcome["errors"] == [{"type": "timeout", "query_index": 1}]
+            assert mock_client.get.await_count == 2
 
 
 class TestDuplicatePrevention:

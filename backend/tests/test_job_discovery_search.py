@@ -252,11 +252,10 @@ class TestDiscoverFromSearch:
             mock_client_class.return_value.__aenter__.return_value = mock_client
             mock_client.get.side_effect = httpx.TimeoutException("Request timeout")
 
-            # New implementation raises SerpAPIError for timeouts
-            with pytest.raises(SerpAPIError) as exc_info:
-                await service._discover_from_search(job_source_search)
-
-            assert exc_info.value.error_type == "timeout"
+            assert await service._discover_from_search(job_source_search) == []
+            assert service._last_search_outcome["status"] == "error"
+            assert service._last_search_outcome["errors"][0]["type"] == "timeout"
+            assert mock_client.get.await_count == 2
 
     @pytest.mark.asyncio
     async def test_empty_search_results(self, mock_db, job_source_search, sample_profile):
