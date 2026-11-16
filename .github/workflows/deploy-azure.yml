@@ -18,7 +18,26 @@ jobs:
     steps:
       - name: Deploy current commit
         run: |
+          set -euo pipefail
           cd /opt/ai-job-search
+
+          stash_before="$(git rev-parse -q --verify refs/stash || true)"
+          git stash push -m "preserve-azure-linkedin-url-patches" -- backend/app/core/application_urls.py backend/tests/test_application_urls.py
+          stash_after="$(git rev-parse -q --verify refs/stash || true)"
+          if [ -z "$stash_after" ] || [ "$stash_after" = "$stash_before" ]; then
+            echo "Expected targeted Azure patch stash was not created; stopping before pull."
+            exit 1
+          fi
+          if ! git diff --quiet HEAD -- backend/app/core/application_urls.py backend/tests/test_application_urls.py || \
+             ! git diff --cached --quiet -- backend/app/core/application_urls.py backend/tests/test_application_urls.py; then
+            echo "Targeted files still have local changes after stashing; stopping before pull."
+            exit 1
+          fi
+
           git pull --ff-only origin master
+
+          grep -Fq '"in.linkedin.com"' backend/app/core/application_urls.py
+          grep -Fq '(?:[^/]+-)?\d+' backend/app/core/application_urls.py
+
           docker compose -p ai-job-search -f docker-compose.prod.yml --env-file .env config --quiet
           docker compose -p ai-job-search -f docker-compose.prod.yml --env-file .env up -d --build
