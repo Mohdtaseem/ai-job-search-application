@@ -19,11 +19,12 @@
 ## Decisions, constraints & rationale
 
 - **Stack:** Python backend API + React frontend; PostgreSQL database; Redis for background jobs.
-- Services are run fully detached (setsid) so they survive the Bash session ending.
+- **Preview startup fix (recurring issue):** the preview runner's shell can't resolve `vite` through npm's script layer, causing "No preview available". Fix: start commands invoke the tool by its direct file path instead of via npm scripts. If the error reappears, check the start script first.
+- Services are run fully detached (setsid) so they survive the Bash session ending — but they do stop between sessions and may need restarting (backend and database were down at least once).
 - Frontend talks to the backend via the dev-server proxy targeting backend port 8000 — no extra config needed.
 - All 9 database migrations applied successfully; health check and test user registration verified working.
-- Backend was installed locally along with PostgreSQL and Redis.
-- **Authentication:** user registration/sign-in flows exist and work against the local database; credentials belong in secure storage only (never in memory or code).
+- Backend installed locally along with PostgreSQL and Redis.
+- **Authentication:** registration/sign-in flows work against the local database; credentials belong in secure storage only (never in memory or code).
 - Known limitations:
   - AI-dependent features (resume parsing, document generation, job ranking) are non-functional — no AI provider key configured.
   - Background job processing requires a worker service that is not started.
