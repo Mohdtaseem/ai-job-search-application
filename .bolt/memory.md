@@ -18,13 +18,13 @@
 
 ## Decisions, constraints & rationale
 
-- **Stack:** Python backend API (port 8000) + React/Vite frontend; PostgreSQL; Redis for background jobs. Readme.md documents start commands and was the reference for fixing startup.
-- **Preview startup (recurring root cause):** the preview environment installs only the *root* package, so nested `frontend/` dependencies are missing in fresh sessions. Root start command now installs frontend dependencies before launching.
-- Start commands invoke `vite`/`tsc` and the backend API through **Node directly** (`node <path>`) instead of npm scripts or `node_modules/.bin` — npm script resolution and executable permissions are both unreliable across sessions.
-- Backend API launcher file can lose executable permission between sessions; don't rely on it.
-- Services run fully detached (setsid) to survive the Bash session, but they do stop between sessions and may need restarting (backend/database down at least once).
+- **Stack:** Python backend API (port 8000) + React/Vite frontend; PostgreSQL; Redis for background jobs. Readme.md documents start commands.
+- **Startup launchers must be Node-based:** the shell script `start_dev.sh` failed with "unsupported shell syntax" — the Bolt command runner rejects certain shell constructs. It was replaced with a Node launcher that starts backend services, waits for the backend, installs frontend packages, and launches the frontend.
+- Launch via **Node directly** (`node <path>`) instead of npm scripts or `node_modules/.bin` — npm script resolution and executable permissions are unreliable across sessions; backend API launcher file can lose executable permission.
+- Preview environment installs only the *root* package, so nested `frontend/` dependencies must be installed by the start command in fresh sessions.
+- Services run fully detached (setsid) but stop between sessions and may need restarting.
 - Frontend reaches backend via dev-server proxy to port 8000 — no extra config.
-- All 9 DB migrations applied; health check and test registration verified working. API health re-verified in the latest session.
+- All 9 DB migrations applied; health check, test registration, launcher syntax, type check, and production build verified working.
 - **Authentication:** registration/sign-in work against the local database; credentials belong in secure storage only (never in memory or code).
 - Known limitations:
   - AI features (resume parsing, document generation, job ranking) non-functional — no AI provider key.
