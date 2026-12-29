@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { createWriteStream } from 'node:fs'
+import { openSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
 
@@ -31,15 +31,16 @@ function wait(milliseconds) {
 startService('postgresql')
 startService('redis-server')
 
-let backendProcess = null
 if (!(await apiIsReady())) {
   const dependencies = spawnSync('python3', ['-c', 'import fastapi, sqlalchemy, uvicorn'], { stdio: 'ignore' })
   if (dependencies.status === 0) {
-    const backendLog = createWriteStream('/tmp/ai-job-search-backend.log', { flags: 'a' })
-    backendProcess = spawn('python3', ['-m', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8000'], {
+    const backendLog = openSync('/tmp/ai-job-search-backend.log', 'a')
+    const backendProcess = spawn('python3', ['-m', 'uvicorn', 'app.main:app', '--host', '0.0.0.0', '--port', '8000'], {
       cwd: backendDir,
+      detached: true,
       stdio: ['ignore', backendLog, backendLog],
     })
+    backendProcess.unref()
 
     for (let attempt = 0; attempt < 30 && !(await apiIsReady()); attempt += 1) {
       await wait(1000)
@@ -64,22 +65,13 @@ const frontendProcess = spawn(process.execPath, ['node_modules/vite/bin/vite.js'
   stdio: 'inherit',
 })
 
-function stopBackend() {
-  if (backendProcess && !backendProcess.killed) {
-    backendProcess.kill('SIGTERM')
-  }
-}
-
 process.on('SIGINT', () => {
   frontendProcess.kill('SIGINT')
-  stopBackend()
 })
 process.on('SIGTERM', () => {
   frontendProcess.kill('SIGTERM')
-  stopBackend()
 })
 
 frontendProcess.on('exit', (code, signal) => {
-  stopBackend()
   process.exit(code ?? (signal ? 1 : 0))
 })
